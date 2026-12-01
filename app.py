@@ -221,9 +221,8 @@ def is_fvg_mitigated(df, fvg):
 
 def evaluate_pair_ml_setup(symbol, setup, fvg, completed_3m, alert_close_time):
     """
-    Computes all 32 features (27 base + 5 market regime features), routes to the
-    dedicated Sideways or Trending ensemble inside the .joblib bundle, and falls
-    back cleanly to the unified or legacy model if needed.
+    Computes all 27 features for the updated calibrated ensemble (XGB + LGBM + RF + ET)
+    AND retains legacy 16-feature keys for backward compatibility with older .joblib bundles.
     Returns: (est_revisit_prob, raw_score, confidence_tier_label, feature_summary_dict)
     """
     crossing_time = setup["time"]
@@ -231,11 +230,15 @@ def evaluate_pair_ml_setup(symbol, setup, fvg, completed_3m, alert_close_time):
     bundle = ml_bundles.get(symbol)
     defaults = PAIR_DEFAULTS.get(symbol, PAIR_DEFAULTS["EUR_JPY"])
 
+    q25_gap = bundle.get("q25_gap", defaults["q25_gap"]) if bundle else defaults["q25_gap"]
+    q50_gap = bundle.get("q50_gap", defaults["q50_gap"]) if bundle else defaults["q50_gap"]
+    q75_gap = bundle.get("q75_gap", defaults["q75_gap"]) if bundle else defaults["q75_gap"]
+
     df_calc = completed_3m.copy()
     df_calc["SMA20"] = df_calc["Close"].rolling(M3_SMA_PERIOD).mean()
     df_calc["SMA50"] = df_calc["Close"].rolling(M5_SMA_PERIOD).mean()
 
-    # 14-period True Range & ATR on M3
+    # 14-period True Range & ATR on M3 (matches training pipeline)
     prev_close = df_calc["Close"].shift(1)
     tr = pd.concat([
         df_calc["High"] - df_calc["Low"],
@@ -244,56 +247,13 @@ def evaluate_pair_ml_setup(symbol, setup, fvg, completed_3m, alert_close_time):
     ], axis=1).max(axis=1)
     df_calc["ATR14"] = tr.rolling(14).mean().bfill().replace(0, 1e-5)
 
-    # 14-period RSI on M3
+    # 14-period RSI on M3 (matches training pipeline)
     delta = df_calc["Close"].diff()
     gain = delta.clip(lower=0).rolling(14).mean()
     loss = (-delta.clip(upper=0)).rolling(14).mean()
     df_calc["RSI14"] = (100.0 - (100.0 / (1.0 + gain / (loss + 1e-8)))).fillna(50.0)
 
-    # --- MARKET REGIME FEATURES (MATCHES TRAINING PIPELINE) ---
-    net_change_20 = (df_calc["Close"] - df_calc["Close"].shift(20)).abs()
-    total_path_20 = df_calc["Close"].diff().abs().rolling(20).sum()
-    df_calc["ER_20"] = (net_change_20 / (total_path_20 + 1e-8)).fillna(0.0)
-
-    sma_above = (df_calc["SMA20"] > df_calc["SMA50"]).astype(float)
-    above_pct_30 = sma_above.rolling(30).mean()
-    df_calc["SMA_Aligned_Pct_30"] = np.maximum(above_pct_30, 1.0 - above_pct_30).fillna(0.5)
-
-    up_move = df_calc["High"] - df_calc["High"].shift(1)
-    down_move = df_calc["Low"].shift(1) - df_calc["Low"]
-    plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
-    minus_dm = np.where((down_move > up_move) & (down_move > 0), down_move, 0.0)
-    plus_di = 100.0 * pd.Series(plus_dm, index=df_calc.index).rolling(14).mean() / df_calc["ATR14"]
-    minus_di = 100.0 * pd.Series(minus_dm, index=df_calc.index).rolling(14).mean() / df_calc["ATR14"]
-    dx = 100.0 * (plus_di - minus_di).abs() / (plus_di + minus_di + 1e-8)
-    df_calc["ADX_14"] = dx.rolling(14).mean().fillna(20.0)
-
-    df_calc["SMA50_Slope_20_ATR"] = (
-        (df_calc["SMA50"] - df_calc["SMA50"].shift(20)).abs() / df_calc["ATR14"]
-    ).fillna(0.0)
-
     current = df_calc.iloc[-1]
-    er_20 = float(current["ER_20"])
-    sma_aligned_pct_30 = float(current["SMA_Aligned_Pct_30"])
-    adx_14 = float(current["ADX_14"])
-    sma50_slope_20_atr = float(current["SMA50_Slope_20_ATR"])
-
-    # Exact Trending vs. Sideways Gate used during training
-    is_trending_regime = int((sma_aligned_pct_30 >= 0.85) and (sma50_slope_20_atr >= 1.5))
-    active_regime_key = "trending" if is_trending_regime == 1 else "sideways"
-    active_regime_label = "TRENDING" if is_trending_regime == 1 else "SIDEWAYS"
-
-    # Select dedicated regime sub-bundle if available, otherwise unified bundle
-    active_model = bundle
-    if bundle is not None and bundle.get("dual_regime_enabled"):
-        sub = bundle.get("regime_models", {}).get(active_regime_key)
-        if sub is not None:
-            active_model = sub
-
-    q25_gap = active_model.get("q25_gap", defaults["q25_gap"]) if active_model else defaults["q25_gap"]
-    q50_gap = active_model.get("q50_gap", defaults["q50_gap"]) if active_model else defaults["q50_gap"]
-    q75_gap = active_model.get("q75_gap", defaults["q75_gap"]) if active_model else defaults["q75_gap"]
-
     c_open = float(current["Open"])
     c_high = float(current["High"])
     c_low = float(current["Low"])
@@ -376,6 +336,7 @@ def evaluate_pair_ml_setup(symbol, setup, fvg, completed_3m, alert_close_time):
     sma20_slope_atr = (sma_3m_20 - sma20_prev3) / cur_atr
 
     row_dict = {
+        # --- Updated 27-Feature Model Inputs ---
         "Wait_After_Cross_Mins": wait_after_cross_mins,
         "FVG_to_Cross_Mins": fvg_to_cross_mins,
         "Total_Setup_Mins": total_setup_mins,
@@ -403,29 +364,22 @@ def evaluate_pair_ml_setup(symbol, setup, fvg, completed_3m, alert_close_time):
         "Wick_in_ATR": wick_in_atr,
         "SMA20_Slope_ATR": sma20_slope_atr,
         "RSI_Exhaustion": rsi_exhaustion,
-        # --- New Regime Features ---
-        "ER_20": er_20,
-        "SMA_Aligned_Pct_30": sma_aligned_pct_30,
-        "ADX_14": adx_14,
-        "SMA50_Slope_20_ATR": sma50_slope_20_atr,
-        "Is_Trending_Regime": is_trending_regime,
-        "Active_Regime": active_regime_label,
-        # --- Legacy Backward Compatibility ---
+        # --- Legacy 16-Feature Keys (Backward Compatibility) ---
         "FVG GAP": gap_size,
         "SMA_3m_20_50_Diff": sma_3m_20_50_diff,
         "SMA_3m20_5m50_Diff": sma_3m20_5m50_diff,
         "SMA_3m50_5m50_Diff": sma_3m50_5m50_diff,
     }
 
-    if active_model is not None:
+    if bundle is not None:
         try:
-            feature_cols = active_model["features"]
+            feature_cols = bundle["features"]
             X_live = pd.DataFrame([row_dict])[feature_cols]
 
-            p_xgb = float(active_model["xgb"].predict_proba(X_live)[0, 1])
-            p_rf = float(active_model["rf"].predict_proba(X_live)[0, 1])
-            et_model = active_model.get("et")
-            lgbm_model = active_model.get("lgbm")
+            p_xgb = float(bundle["xgb"].predict_proba(X_live)[0, 1])
+            p_rf = float(bundle["rf"].predict_proba(X_live)[0, 1])
+            et_model = bundle.get("et")
+            lgbm_model = bundle.get("lgbm")
 
             if et_model is not None and lgbm_model is not None:
                 p_et = float(et_model.predict_proba(X_live)[0, 1])
@@ -437,36 +391,36 @@ def evaluate_pair_ml_setup(symbol, setup, fvg, completed_3m, alert_close_time):
             else:
                 raw_score = 0.55 * p_xgb + 0.45 * p_rf
 
-            p30 = active_model.get("p30_cutoff", 0.45)
-            p50 = active_model.get("p50_cutoff", 0.50)
-            p70 = active_model.get("p70_cutoff", 0.55)
-            p85 = active_model.get("p85_cutoff")
-            tier_wrs = active_model.get("tier_winrates", {})
+            p30 = bundle.get("p30_cutoff", 0.45)
+            p50 = bundle.get("p50_cutoff", 0.50)
+            p70 = bundle.get("p70_cutoff", 0.55)
+            p85 = bundle.get("p85_cutoff")
+            tier_wrs = bundle.get("tier_winrates", {})
 
             if p85 is not None and raw_score >= p85:
-                tier = f"🚀 ULTRA CONVICTION (Top 15% | {active_regime_label})"
+                tier = "🚀 ULTRA CONVICTION (Top 15%)"
                 tier_wr = tier_wrs.get("top15", tier_wrs.get("top30", 0.870))
             elif raw_score >= p70:
-                tier = f"🔥 HIGH CONVICTION (Top 30% | {active_regime_label})"
+                tier = "🔥 HIGH CONVICTION (Top 30%)"
                 tier_wr = tier_wrs.get("top30", 0.848)
             elif raw_score >= p50:
-                tier = f"✅ STRONG SETUP (Top 50% | {active_regime_label})"
+                tier = "✅ STRONG SETUP (Top 50%)"
                 tier_wr = tier_wrs.get("top50", 0.817)
             elif raw_score >= p30:
-                tier = f"🟡 MODERATE SETUP (Top 70% | {active_regime_label})"
+                tier = "🟡 MODERATE SETUP (Top 70%)"
                 tier_wr = tier_wrs.get("top70", 0.801)
             else:
-                tier = f"⚠️ LOW PROBABILITY (Bottom 30% | {active_regime_label})"
+                tier = "⚠️ LOW PROBABILITY (Bottom 30%)"
                 tier_wr = tier_wrs.get("bottom30", 0.705)
 
-            calibrator = active_model.get("calibrator")
+            calibrator = bundle.get("calibrator")
             est_wr = float(calibrator.predict([raw_score])[0]) if calibrator is not None else float(tier_wr)
 
             return float(est_wr), raw_score, tier, row_dict
         except Exception as e:
             log_msg(f"ML prediction error for {symbol}, using empirical lookup: {e}")
 
-    # Empirical fallback
+    # Empirical fallback calibrated to JPY cross timing regimes
     wait_empirical_map = {
         3.0: 0.705, 6.0: 0.805, 9.0: 0.861, 12.0: 0.750,
         15.0: 0.832, 18.0: 0.860, 21.0: 0.804, 24.0: 0.826,
@@ -484,11 +438,11 @@ def evaluate_pair_ml_setup(symbol, setup, fvg, completed_3m, alert_close_time):
 
     base_prob = float(np.clip(base_prob, 0.50, 0.92))
     if base_prob >= 0.83:
-        tier = f"🔥 HIGH CONVICTION ({active_regime_label} Fallback)"
+        tier = "🔥 HIGH CONVICTION (Sweet-Spot Regime)"
     elif base_prob >= 0.79:
-        tier = f"✅ STRONG SETUP ({active_regime_label} Fallback)"
+        tier = "✅ STRONG SETUP (Post-Cross Regime)"
     else:
-        tier = f"⚠️ LOWER PROBABILITY ({active_regime_label} Fallback)"
+        tier = "⚠️ LOWER PROBABILITY (Pre-Cross / Exhaustion)"
 
     return base_prob, base_prob, tier, row_dict
 
