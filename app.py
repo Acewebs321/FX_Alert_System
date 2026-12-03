@@ -218,233 +218,758 @@ def is_fvg_mitigated(df, fvg):
     if fvg["type"] == "Bearish FVG":
         return bool((later["High"] >= fvg["bottom"]).any())
     return bool((later["Low"] <= fvg["top"]).any())
-
 def evaluate_pair_ml_setup(symbol, setup, fvg, completed_3m, alert_close_time):
     """
-    Computes all 27 features for the updated calibrated ensemble (XGB + LGBM + RF + ET)
-    AND retains legacy 16-feature keys for backward compatibility with older .joblib bundles.
-    Returns: (est_revisit_prob, raw_score, confidence_tier_label, feature_summary_dict)
+    Updated FX Pulse ML prediction function.
+
+    Compatible with the new training script:
+        fvg_revisit_model_EUR_JPY.joblib
+        fvg_revisit_model_GBP_JPY.joblib
+
+    Uses:
+        - Selected XGBoost or Random Forest model
+        - Isotonic probability calibration
+        - Exact 16 training features
+        - Calibration-derived confidence thresholds
+
+    Returns:
+        (
+            calibrated_revisit_probability,
+            raw_model_probability,
+            confidence_tier,
+            feature_summary
+        )
+
+    IMPORTANT:
+        No empirical probability fallback is used.
+        If the model is unavailable or prediction fails, NaN is returned.
     """
-    crossing_time = setup["time"]
-    fvg_time = fvg["time"]
+
+    import numpy as np
+    import pandas as pd
+
+    # =========================================================
+    # 1. GET THE CORRECT MODEL BUNDLE
+    # =========================================================
+
+    symbol = str(symbol).strip().upper().replace("/", "_")
+
     bundle = ml_bundles.get(symbol)
-    defaults = PAIR_DEFAULTS.get(symbol, PAIR_DEFAULTS["EUR_JPY"])
 
-    q25_gap = bundle.get("q25_gap", defaults["q25_gap"]) if bundle else defaults["q25_gap"]
-    q50_gap = bundle.get("q50_gap", defaults["q50_gap"]) if bundle else defaults["q50_gap"]
-    q75_gap = bundle.get("q75_gap", defaults["q75_gap"]) if bundle else defaults["q75_gap"]
+    def model_unavailable(reason, feature_summary=None):
 
-    df_calc = completed_3m.copy()
-    df_calc["SMA20"] = df_calc["Close"].rolling(M3_SMA_PERIOD).mean()
-    df_calc["SMA50"] = df_calc["Close"].rolling(M5_SMA_PERIOD).mean()
+        summary = dict(feature_summary or {})
+        summary["ML Status"] = "MODEL UNAVAILABLE"
+        summary["ML Error"] = str(reason)
 
-    # 14-period True Range & ATR on M3 (matches training pipeline)
-    prev_close = df_calc["Close"].shift(1)
-    tr = pd.concat([
-        df_calc["High"] - df_calc["Low"],
-        (df_calc["High"] - prev_close).abs(),
-        (df_calc["Low"] - prev_close).abs()
-    ], axis=1).max(axis=1)
-    df_calc["ATR14"] = tr.rolling(14).mean().bfill().replace(0, 1e-5)
+        log_msg(
+            f"[{symbol}] ML prediction unavailable: {reason}"
+        )
 
-    # 14-period RSI on M3 (matches training pipeline)
-    delta = df_calc["Close"].diff()
-    gain = delta.clip(lower=0).rolling(14).mean()
-    loss = (-delta.clip(upper=0)).rolling(14).mean()
-    df_calc["RSI14"] = (100.0 - (100.0 / (1.0 + gain / (loss + 1e-8)))).fillna(50.0)
+        return (
+            float("nan"),
+            float("nan"),
+            "⚠️ MODEL UNAVAILABLE",
+            summary
+        )
 
-    current = df_calc.iloc[-1]
-    c_open = float(current["Open"])
-    c_high = float(current["High"])
-    c_low = float(current["Low"])
-    c_close = float(current["Close"])
-    cur_atr = float(current["ATR14"]) if pd.notna(current["ATR14"]) and current["ATR14"] > 0 else 1e-5
-    cur_rsi = float(current["RSI14"]) if pd.notna(current["RSI14"]) else 50.0
+    if bundle is None:
+        return model_unavailable(
+            f"No trained model loaded for {symbol}"
+        )
 
-    sma_3m_20 = float(current["SMA20"])
-    sma_3m_50 = float(current["SMA50"]) if pd.notna(current["SMA50"]) else sma_3m_20
+    try:
 
-    sma_5m_50 = setup.get("m5_sma50")
-    if sma_5m_50 is None or pd.isna(sma_5m_50):
-        _, sma_5m_50 = get_m5_trend_and_sma(symbol)
-    if sma_5m_50 is None or pd.isna(sma_5m_50):
-        sma_5m_50 = sma_3m_50
-    sma_5m_50 = float(sma_5m_50)
+        # =====================================================
+        # 2. VALIDATE MODEL BUNDLE
+        # =====================================================
 
-    trend_bullish = 1 if setup["trend"] == "bullish" else 0
-    sign = 1.0 if trend_bullish == 1 else -1.0
+        if bundle.get("bundle_version") != 2:
+            raise ValueError(
+                "Incompatible model version. "
+                "Expected bundle_version=2. Retrain the model."
+            )
 
-    # Timing features
-    fvg_to_cross_mins = (crossing_time - fvg_time).total_seconds() / 60.0
-    wait_after_cross_mins = (alert_close_time - crossing_time).total_seconds() / 60.0
-    total_setup_mins = (alert_close_time - fvg_time).total_seconds() / 60.0
-    wait_to_total_ratio = wait_after_cross_mins / (abs(total_setup_mins) + 1.0)
+        if bundle.get("symbol") != symbol:
+            raise ValueError(
+                f"Model symbol mismatch: {bundle.get('symbol')}"
+            )
 
-    wait_rounded = round(wait_after_cross_mins, 1)
-    is_precross_fvg = int(wait_rounded <= 3.0)
-    is_sweetspot_wait = int(wait_rounded in [6.0, 9.0, 15.0, 18.0, 21.0, 24.0])
-    is_peak_wait_9_or_18 = int(wait_rounded in [9.0, 18.0])
-    is_late_wait_27_30 = int(wait_rounded in [27.0, 30.0])
+        model = bundle.get("model")
+        calibrator = bundle.get("calibrator")
 
-    # Gap features
-    fvg_top = float(fvg["top"])
-    fvg_bottom = float(fvg["bottom"])
-    gap_size = abs(fvg_top - fvg_bottom)
-    is_optimal_gap = int((gap_size > q25_gap) and (gap_size <= q50_gap))
-    is_exhaustion_gap = int(gap_size > q75_gap)
-    gap_relative_to_median = gap_size / (q50_gap + 1e-8)
+        if model is None:
+            raise ValueError("Model estimator is missing.")
 
-    # Cyclical & Session features (UTC)
-    alert_utc = pd.Timestamp(alert_close_time)
-    if alert_utc.tzinfo is not None:
-        alert_utc = alert_utc.tz_convert("UTC")
-    hour = int(alert_utc.hour)
-    hour_float = hour + alert_utc.minute / 60.0
-    hour_sin = float(np.sin(2.0 * np.pi * hour_float / 24.0))
-    hour_cos = float(np.cos(2.0 * np.pi * hour_float / 24.0))
-    is_london_open = int(7 <= hour < 10)
-    is_ny_overlap = int(13 <= hour <= 16)
-    is_late_session = int(hour >= 17)
+        if calibrator is None:
+            raise ValueError("Probability calibrator is missing.")
 
-    # Scale-invariant SMA spreads (basis points) + legacy raw diffs
-    price_ref = abs(sma_3m_20) + 1e-8
-    sma_3m_20_50_diff = (sma_3m_20 - sma_3m_50) * sign
-    sma_3m20_5m50_diff = (sma_3m_20 - sma_5m_50) * sign
-    sma_3m50_5m50_diff = (sma_3m_50 - sma_5m_50) * sign
+        if not hasattr(model, "predict_proba"):
+            raise ValueError(
+                "The selected model does not support predict_proba()."
+            )
 
-    sma_3m_20_50_pct = sma_3m_20_50_diff / price_ref * 10000.0
-    sma_3m20_5m50_pct = sma_3m20_5m50_diff / price_ref * 10000.0
-    sma_3m50_5m50_pct = sma_3m50_5m50_diff / price_ref * 10000.0
+        # =====================================================
+        # 3. VALIDATE INPUT DATA
+        # =====================================================
 
-    gap_to_3m_spread_ratio = gap_size / (abs(sma_3m_20 - sma_3m_50) + 1e-6)
-    gap_to_5m_spread_ratio = gap_size / (abs(sma_3m_20 - sma_5m_50) + 1e-6)
+        if completed_3m is None or completed_3m.empty:
+            raise ValueError("No completed M3 candles available.")
 
-    # ATR & Price-Action Geometry features
-    if fvg["type"] == "Bearish FVG":
-        dist_to_fvg = fvg_bottom - c_close
-        rejection_wick = c_high - max(c_open, c_close)
-        rsi_exhaustion = 100.0 - cur_rsi
-    else:
-        dist_to_fvg = c_close - fvg_top
-        rejection_wick = min(c_open, c_close) - c_low
-        rsi_exhaustion = cur_rsi
+        required_columns = [
+            "Open",
+            "High",
+            "Low",
+            "Close"
+        ]
 
-    dist_in_atr = dist_to_fvg / cur_atr
-    gap_in_atr = gap_size / cur_atr
-    wick_in_atr = rejection_wick / cur_atr
-    sma20_prev3 = float(df_calc["SMA20"].iloc[-4]) if len(df_calc) >= 4 and pd.notna(df_calc["SMA20"].iloc[-4]) else sma_3m_20
-    sma20_slope_atr = (sma_3m_20 - sma20_prev3) / cur_atr
+        missing_columns = [
+            col for col in required_columns
+            if col not in completed_3m.columns
+        ]
 
-    row_dict = {
-        # --- Updated 27-Feature Model Inputs ---
-        "Wait_After_Cross_Mins": wait_after_cross_mins,
-        "FVG_to_Cross_Mins": fvg_to_cross_mins,
-        "Total_Setup_Mins": total_setup_mins,
-        "Wait_to_Total_Ratio": wait_to_total_ratio,
-        "Is_PreCross_FVG": is_precross_fvg,
-        "Is_SweetSpot_Wait": is_sweetspot_wait,
-        "Is_Peak_Wait_9_or_18": is_peak_wait_9_or_18,
-        "Is_Late_Wait_27_30": is_late_wait_27_30,
-        "Gap_Relative_to_Median": gap_relative_to_median,
-        "Is_Optimal_Gap": is_optimal_gap,
-        "Is_Exhaustion_Gap": is_exhaustion_gap,
-        "Hour_Sin": hour_sin,
-        "Hour_Cos": hour_cos,
-        "Is_London_Open": is_london_open,
-        "Is_NY_Overlap": is_ny_overlap,
-        "Is_Late_Session": is_late_session,
-        "SMA_3m_20_50_Pct": sma_3m_20_50_pct,
-        "SMA_3m20_5m50_Pct": sma_3m20_5m50_pct,
-        "SMA_3m50_5m50_Pct": sma_3m50_5m50_pct,
-        "Gap_to_3mSpread_Ratio": gap_to_3m_spread_ratio,
-        "Gap_to_5mSpread_Ratio": gap_to_5m_spread_ratio,
-        "Trend_Bullish": trend_bullish,
-        "Dist_in_ATR": dist_in_atr,
-        "Gap_in_ATR": gap_in_atr,
-        "Wick_in_ATR": wick_in_atr,
-        "SMA20_Slope_ATR": sma20_slope_atr,
-        "RSI_Exhaustion": rsi_exhaustion,
-        # --- Legacy 16-Feature Keys (Backward Compatibility) ---
-        "FVG GAP": gap_size,
-        "SMA_3m_20_50_Diff": sma_3m_20_50_diff,
-        "SMA_3m20_5m50_Diff": sma_3m20_5m50_diff,
-        "SMA_3m50_5m50_Diff": sma_3m50_5m50_diff,
-    }
+        if missing_columns:
+            raise ValueError(
+                f"Missing M3 candle columns: {missing_columns}"
+            )
 
-    if bundle is not None:
-        try:
-            feature_cols = bundle["features"]
-            X_live = pd.DataFrame([row_dict])[feature_cols]
+        if len(completed_3m) < 60:
+            raise ValueError(
+                "Not enough completed M3 candles for indicator calculations."
+            )
 
-            p_xgb = float(bundle["xgb"].predict_proba(X_live)[0, 1])
-            p_rf = float(bundle["rf"].predict_proba(X_live)[0, 1])
-            et_model = bundle.get("et")
-            lgbm_model = bundle.get("lgbm")
+        # =====================================================
+        # 4. NORMALISE TIMESTAMPS TO UTC
+        # =====================================================
 
-            if et_model is not None and lgbm_model is not None:
-                p_et = float(et_model.predict_proba(X_live)[0, 1])
-                p_lgbm = float(lgbm_model.predict_proba(X_live)[0, 1])
-                raw_score = 0.40 * p_xgb + 0.30 * p_lgbm + 0.15 * p_rf + 0.15 * p_et
-            elif et_model is not None:
-                p_et = float(et_model.predict_proba(X_live)[0, 1])
-                raw_score = 0.50 * p_xgb + 0.30 * p_rf + 0.20 * p_et
+        def to_utc(value, field_name):
+
+            if value is None or pd.isna(value):
+                raise ValueError(
+                    f"{field_name} is missing."
+                )
+
+            timestamp = pd.Timestamp(value)
+
+            if timestamp.tzinfo is None:
+                timestamp = timestamp.tz_localize("UTC")
             else:
-                raw_score = 0.55 * p_xgb + 0.45 * p_rf
+                timestamp = timestamp.tz_convert("UTC")
 
-            p30 = bundle.get("p30_cutoff", 0.45)
-            p50 = bundle.get("p50_cutoff", 0.50)
-            p70 = bundle.get("p70_cutoff", 0.55)
-            p85 = bundle.get("p85_cutoff")
-            tier_wrs = bundle.get("tier_winrates", {})
+            return timestamp
 
-            if p85 is not None and raw_score >= p85:
-                tier = "🚀 ULTRA CONVICTION (Top 15%)"
-                tier_wr = tier_wrs.get("top15", tier_wrs.get("top30", 0.870))
-            elif raw_score >= p70:
-                tier = "🔥 HIGH CONVICTION (Top 30%)"
-                tier_wr = tier_wrs.get("top30", 0.848)
-            elif raw_score >= p50:
-                tier = "✅ STRONG SETUP (Top 50%)"
-                tier_wr = tier_wrs.get("top50", 0.817)
-            elif raw_score >= p30:
-                tier = "🟡 MODERATE SETUP (Top 70%)"
-                tier_wr = tier_wrs.get("top70", 0.801)
-            else:
-                tier = "⚠️ LOW PROBABILITY (Bottom 30%)"
-                tier_wr = tier_wrs.get("bottom30", 0.705)
+        crossing_time = to_utc(
+            setup["time"],
+            "Crossing time"
+        )
 
-            calibrator = bundle.get("calibrator")
-            est_wr = float(calibrator.predict([raw_score])[0]) if calibrator is not None else float(tier_wr)
+        fvg_time = to_utc(
+            fvg["time"],
+            "FVG time"
+        )
 
-            return float(est_wr), raw_score, tier, row_dict
-        except Exception as e:
-            log_msg(f"ML prediction error for {symbol}, using empirical lookup: {e}")
+        alert_time = to_utc(
+            alert_close_time,
+            "Alert close time"
+        )
 
-    # Empirical fallback calibrated to JPY cross timing regimes
-    wait_empirical_map = {
-        3.0: 0.705, 6.0: 0.805, 9.0: 0.861, 12.0: 0.750,
-        15.0: 0.832, 18.0: 0.860, 21.0: 0.804, 24.0: 0.826,
-        27.0: 0.756, 30.0: 0.726, 33.0: 0.800
-    }
-    base_prob = wait_empirical_map.get(wait_rounded, 0.783)
-    if is_exhaustion_gap:
-        base_prob -= 0.028
-    elif is_optimal_gap:
-        base_prob += 0.015
-    if is_ny_overlap:
-        base_prob += 0.012
-    elif is_late_session:
-        base_prob -= 0.015
+        if alert_time < crossing_time:
+            raise ValueError(
+                "Alert close time is earlier than the SMA crossing."
+            )
 
-    base_prob = float(np.clip(base_prob, 0.50, 0.92))
-    if base_prob >= 0.83:
-        tier = "🔥 HIGH CONVICTION (Sweet-Spot Regime)"
-    elif base_prob >= 0.79:
-        tier = "✅ STRONG SETUP (Post-Cross Regime)"
-    else:
-        tier = "⚠️ LOWER PROBABILITY (Pre-Cross / Exhaustion)"
+        if crossing_time < fvg_time:
+            # This can be valid for an FVG created after the crossing.
+            pass
 
-    return base_prob, base_prob, tier, row_dict
+        # =====================================================
+        # 5. CALCULATE INDICATORS
+        #    Same formulas as the updated training script.
+        # =====================================================
+
+        df_calc = completed_3m.copy()
+
+        for column in required_columns:
+
+            df_calc[column] = pd.to_numeric(
+                df_calc[column],
+                errors="coerce"
+            )
+
+        df_calc = df_calc.dropna(
+            subset=required_columns
+        )
+
+        if len(df_calc) < 60:
+            raise ValueError(
+                "Insufficient valid M3 candles after cleaning."
+            )
+
+        m3_period = globals().get(
+            "M3_SMA_PERIOD", 20
+        )
+
+        m5_period = globals().get(
+            "M5_SMA_PERIOD", 50
+        )
+
+        # M3 SMA20
+        df_calc["SMA20"] = (
+            df_calc["Close"]
+            .rolling(
+                m3_period,
+                min_periods=m3_period
+            )
+            .mean()
+        )
+
+        # M3 SMA50
+        df_calc["SMA50"] = (
+            df_calc["Close"]
+            .rolling(
+                m5_period,
+                min_periods=m5_period
+            )
+            .mean()
+        )
+
+        # -----------------------------------------------------
+        # ATR14
+        # -----------------------------------------------------
+
+        previous_close = df_calc["Close"].shift(1)
+
+        true_range = pd.concat(
+            [
+                df_calc["High"] - df_calc["Low"],
+
+                (
+                    df_calc["High"] - previous_close
+                ).abs(),
+
+                (
+                    df_calc["Low"] - previous_close
+                ).abs()
+            ],
+            axis=1
+        ).max(axis=1)
+
+        df_calc["ATR14"] = (
+            true_range
+            .rolling(14, min_periods=14)
+            .mean()
+        )
+
+        df_calc["ATR14"] = (
+            df_calc["ATR14"].replace(0, np.nan)
+        )
+
+        # -----------------------------------------------------
+        # RSI14
+        # -----------------------------------------------------
+
+        delta = df_calc["Close"].diff()
+
+        gain = (
+            delta.clip(lower=0)
+            .rolling(14, min_periods=14)
+            .mean()
+        )
+
+        loss = (
+            (-delta.clip(upper=0))
+            .rolling(14, min_periods=14)
+            .mean()
+        )
+
+        rs = gain / loss.replace(0, np.nan)
+
+        df_calc["RSI14"] = (
+            100.0 - (100.0 / (1.0 + rs))
+        )
+
+        df_calc["RSI14"] = (
+            df_calc["RSI14"].fillna(50.0)
+        )
+
+        # =====================================================
+        # 6. GET CURRENT CANDLE VALUES
+        # =====================================================
+
+        current = df_calc.iloc[-1]
+
+        c_open = float(current["Open"])
+        c_high = float(current["High"])
+        c_low = float(current["Low"])
+        c_close = float(current["Close"])
+
+        sma_3m_20 = float(current["SMA20"])
+        sma_3m_50 = float(current["SMA50"])
+
+        cur_atr = float(current["ATR14"])
+        cur_rsi = float(current["RSI14"])
+
+        if not np.isfinite(sma_3m_20):
+            raise ValueError("M3 SMA20 unavailable.")
+
+        if not np.isfinite(sma_3m_50):
+            raise ValueError("M3 SMA50 unavailable.")
+
+        if not np.isfinite(cur_atr) or cur_atr <= 0:
+            raise ValueError("Invalid M3 ATR14.")
+
+        if not np.isfinite(cur_rsi):
+            raise ValueError("Invalid RSI14.")
+
+        # =====================================================
+        # 7. GET M5 SMA50
+        # =====================================================
+
+        sma_5m_50 = setup.get("m5_sma50")
+
+        if sma_5m_50 is None or pd.isna(sma_5m_50):
+
+            if "get_m5_trend_and_sma" in globals():
+
+                _, sma_5m_50 = get_m5_trend_and_sma(
+                    symbol
+                )
+
+        if sma_5m_50 is None or pd.isna(sma_5m_50):
+
+            raise ValueError(
+                "M5 SMA50 unavailable. "
+                "Do not substitute M3 SMA50 for M5 SMA50."
+            )
+
+        sma_5m_50 = float(sma_5m_50)
+
+        if not np.isfinite(sma_5m_50):
+            raise ValueError("Invalid M5 SMA50.")
+
+        # =====================================================
+        # 8. TREND INFORMATION
+        # =====================================================
+
+        trend = str(
+            setup["trend"]
+        ).strip().lower()
+
+        if trend not in ("bullish", "bearish"):
+            raise ValueError(
+                "Trend must be bullish or bearish."
+            )
+
+        trend_bullish = (
+            1 if trend == "bullish" else 0
+        )
+
+        sign = (
+            1.0 if trend_bullish == 1 else -1.0
+        )
+
+        # =====================================================
+        # 9. TIMING FEATURES
+        # =====================================================
+
+        fvg_to_cross_mins = (
+            crossing_time - fvg_time
+        ).total_seconds() / 60.0
+
+        wait_after_cross_mins = (
+            alert_time - crossing_time
+        ).total_seconds() / 60.0
+
+        total_setup_mins = (
+            alert_time - fvg_time
+        ).total_seconds() / 60.0
+
+        # =====================================================
+        # 10. FVG INFORMATION
+        # =====================================================
+
+        fvg_type = str(
+            fvg["type"]
+        ).strip()
+
+        if fvg_type not in (
+            "Bearish FVG",
+            "Bullish FVG"
+        ):
+            raise ValueError(
+                f"Unknown FVG type: {fvg_type}"
+            )
+
+        fvg_top = float(fvg["top"])
+        fvg_bottom = float(fvg["bottom"])
+
+        gap_size = abs(
+            fvg_top - fvg_bottom
+        )
+
+        if gap_size <= 0:
+            raise ValueError("Invalid FVG gap size.")
+
+        # =====================================================
+        # 11. PRICE ACTION / ATR FEATURES
+        # =====================================================
+
+        if fvg_type == "Bearish FVG":
+
+            dist_to_fvg = (
+                fvg_bottom - c_close
+            )
+
+            rejection_wick = (
+                c_high - max(c_open, c_close)
+            )
+
+            rsi_exhaustion = (
+                100.0 - cur_rsi
+            )
+
+        else:
+
+            dist_to_fvg = (
+                c_close - fvg_top
+            )
+
+            rejection_wick = (
+                min(c_open, c_close) - c_low
+            )
+
+            rsi_exhaustion = cur_rsi
+
+        dist_in_atr = (
+            dist_to_fvg / cur_atr
+        )
+
+        gap_in_atr = (
+            gap_size / cur_atr
+        )
+
+        wick_in_atr = (
+            rejection_wick / cur_atr
+        )
+
+        # Same three-candle SMA slope calculation as training.
+        sma20_prev3 = float(
+            df_calc["SMA20"].iloc[-4]
+        )
+
+        if not np.isfinite(sma20_prev3):
+            raise ValueError(
+                "Previous M3 SMA20 unavailable."
+            )
+
+        sma20_slope_atr = (
+            sma_3m_20 - sma20_prev3
+        ) / cur_atr
+
+        # =====================================================
+        # 12. SMA SPREAD FEATURES
+        # =====================================================
+
+        price_ref = abs(sma_3m_20)
+
+        if price_ref <= 0:
+            raise ValueError("Invalid SMA20 price reference.")
+
+        sma_3m_20_50_pct = (
+            (sma_3m_20 - sma_3m_50)
+            * sign / price_ref * 10000.0
+        )
+
+        sma_3m20_5m50_pct = (
+            (sma_3m_20 - sma_5m_50)
+            * sign / price_ref * 10000.0
+        )
+
+        sma_3m50_5m50_pct = (
+            (sma_3m_50 - sma_5m_50)
+            * sign / price_ref * 10000.0
+        )
+
+        # =====================================================
+        # 13. GAP-TO-SPREAD FEATURES
+        # =====================================================
+
+        gap_to_3m_spread_ratio = (
+            gap_size /
+            (
+                abs(sma_3m_20 - sma_3m_50)
+                + 1e-8
+            )
+        )
+
+        gap_to_5m_spread_ratio = (
+            gap_size /
+            (
+                abs(sma_3m_20 - sma_5m_50)
+                + 1e-8
+            )
+        )
+
+        # =====================================================
+        # 14. TIME-OF-DAY FEATURES
+        # =====================================================
+
+        alert_utc = alert_time
+
+        hour_float = (
+            alert_utc.hour
+            + alert_utc.minute / 60.0
+            + alert_utc.second / 3600.0
+        )
+
+        hour_sin = float(
+            np.sin(
+                2.0 * np.pi * hour_float / 24.0
+            )
+        )
+
+        hour_cos = float(
+            np.cos(
+                2.0 * np.pi * hour_float / 24.0
+            )
+        )
+
+        # =====================================================
+        # 15. BUILD THE EXACT 16 MODEL FEATURES
+        # =====================================================
+
+        row_dict = {
+
+            "Wait_After_Cross_Mins":
+                wait_after_cross_mins,
+
+            "FVG_to_Cross_Mins":
+                fvg_to_cross_mins,
+
+            "Total_Setup_Mins":
+                total_setup_mins,
+
+            "Dist_in_ATR":
+                dist_in_atr,
+
+            "Gap_in_ATR":
+                gap_in_atr,
+
+            "Wick_in_ATR":
+                wick_in_atr,
+
+            "SMA20_Slope_ATR":
+                sma20_slope_atr,
+
+            "RSI_Exhaustion":
+                rsi_exhaustion,
+
+            "SMA_3m_20_50_Pct":
+                sma_3m_20_50_pct,
+
+            "SMA_3m20_5m50_Pct":
+                sma_3m20_5m50_pct,
+
+            "SMA_3m50_5m50_Pct":
+                sma_3m50_5m50_pct,
+
+            "Gap_to_3mSpread_Ratio":
+                gap_to_3m_spread_ratio,
+
+            "Gap_to_5mSpread_Ratio":
+                gap_to_5m_spread_ratio,
+
+            "Hour_Sin":
+                hour_sin,
+
+            "Hour_Cos":
+                hour_cos,
+
+            "Trend_Bullish":
+                trend_bullish
+        }
+
+        # =====================================================
+        # 16. VALIDATE FEATURE SCHEMA
+        # =====================================================
+
+        expected_features = [
+            "Wait_After_Cross_Mins",
+            "FVG_to_Cross_Mins",
+            "Total_Setup_Mins",
+            "Dist_in_ATR",
+            "Gap_in_ATR",
+            "Wick_in_ATR",
+            "SMA20_Slope_ATR",
+            "RSI_Exhaustion",
+            "SMA_3m_20_50_Pct",
+            "SMA_3m20_5m50_Pct",
+            "SMA_3m50_5m50_Pct",
+            "Gap_to_3mSpread_Ratio",
+            "Gap_to_5mSpread_Ratio",
+            "Hour_Sin",
+            "Hour_Cos",
+            "Trend_Bullish"
+        ]
+
+        feature_cols = bundle.get("features")
+
+        if feature_cols != expected_features:
+            raise ValueError(
+                "Model feature names/order do not match "
+                "the updated training script."
+            )
+
+        X_live = pd.DataFrame(
+            [[row_dict[col] for col in feature_cols]],
+            columns=feature_cols
+        )
+
+        X_live = X_live.replace(
+            [np.inf, -np.inf],
+            np.nan
+        )
+
+        if not np.isfinite(
+            X_live.to_numpy(dtype=float)
+        ).all():
+
+            raise ValueError(
+                "Live ML features contain missing or infinite values."
+            )
+
+        # =====================================================
+        # 17. RAW MODEL PREDICTION
+        # =====================================================
+
+        raw_score = float(
+            model.predict_proba(X_live)[0, 1]
+        )
+
+        # =====================================================
+        # 18. CALIBRATED PROBABILITY
+        # =====================================================
+
+        calibrated_probability = float(
+            calibrator.predict(
+                np.asarray([raw_score])
+            )[0]
+        )
+
+        calibrated_probability = float(
+            np.clip(
+                calibrated_probability,
+                0.0,
+                1.0
+            )
+        )
+
+        # =====================================================
+        # 19. CALIBRATION-DERIVED CONFIDENCE TIERS
+        # =====================================================
+
+        cutoffs = bundle.get("cutoffs", {})
+
+        p30 = cutoffs.get("p30_cutoff")
+        p50 = cutoffs.get("p50_cutoff")
+        p70 = cutoffs.get("p70_cutoff")
+        p85 = cutoffs.get("p85_cutoff")
+
+        if any(
+            value is None
+            for value in (p30, p50, p70, p85)
+        ):
+
+            raise ValueError(
+                "Model bundle is missing confidence cutoffs."
+            )
+
+        if calibrated_probability >= p85:
+
+            tier = (
+                "🚀 ULTRA CONVICTION (Top 15%)"
+            )
+
+        elif calibrated_probability >= p70:
+
+            tier = (
+                "🔥 HIGH CONVICTION (Top 30%)"
+            )
+
+        elif calibrated_probability >= p50:
+
+            tier = (
+                "✅ STRONG SETUP (Top 50%)"
+            )
+
+        elif calibrated_probability >= p30:
+
+            tier = (
+                "🟡 MODERATE SETUP (Top 70%)"
+            )
+
+        else:
+
+            tier = (
+                "⚠️ LOWER REVISIT PROBABILITY"
+            )
+
+        # =====================================================
+        # 20. FEATURE SUMMARY FOR DASHBOARD
+        # =====================================================
+
+        feature_summary = {
+
+            **row_dict,
+
+            "FVG GAP": gap_size,
+
+            "3min 20 SMA": sma_3m_20,
+
+            "3min 50 SMA": sma_3m_50,
+
+            "5min 50 SMA": sma_5m_50,
+
+            "Trend": trend.title(),
+
+            "FVG Type": fvg_type,
+
+            "Raw Model Probability": raw_score,
+
+            "Calibrated Revisit Probability":
+                calibrated_probability,
+
+            "Prediction Horizon Minutes":
+                bundle.get(
+                    "revisit_horizon_minutes",
+                    60
+                ),
+
+            "Selected Model":
+                bundle.get(
+                    "selected_model_name",
+                    "Unknown"
+                ),
+
+            "Confidence Tier": tier,
+
+            "ML Status": "SUCCESS"
+        }
+
+        # =====================================================
+        # 21. RETURN RESULTS
+        # =====================================================
+
+        return (
+            calibrated_probability,
+            raw_score,
+            tier,
+            feature_summary
+        )
+
+    except Exception as e:
+
+        return model_unavailable(e)
 
 # ==============================
 # ECONOMIC CALENDAR
