@@ -1,15 +1,19 @@
+
+
 import requests
 import pandas as pd
 import numpy as np
 import time
 import os
+import csv
+
 import threading
 import sqlite3
 import joblib
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from collections import deque
-from flask import Flask, jsonify, request, render_template_string
+from flask import Flask, jsonify, request, render_template_string, send_file
 
 
 
@@ -41,6 +45,7 @@ app_state = {
 
 
 OANDA_URL = "https://api-fxpractice.oanda.com"
+OANDA_URL = "https://api-fxpractice.oanda.com"
 TELEGRAM_TOKEN = "8641583463:AAGrsLR0Xmf-fOd3FXafjC8lbqUiqCasZGM"
 TELEGRAM_CHAT_ID ="1110417286"
 OANDA_TOKEN = "56c3289f164a1a64b30de44241b6ec5a-4aa1d8f08ad01339e4ee2f4d6be3d7c9"
@@ -52,9 +57,28 @@ M3_SMA_PERIOD = 20
 M5_SMA_PERIOD = 50
 FVG_LOOKAHEAD = 10
 M5_CACHE_SECONDS = 60
+
 MAX_SETUP_AGE_SECONDS = 30 * 60  # Never retain/act on a setup older than 30 minutes.
 DB_CLEANUP_INTERVAL_SECONDS = 5 * 60
 ALERT_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "alert_deduplication.sqlite3")
+REVISIT_LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "live_revisit_log.csv")
+REVISIT_LOG_COLUMNS = [
+    "Alert Time (UTC)", "Symbol", "Direction", "FVG Type",
+    "FVG Bottom", "FVG Top", "ML Prob", "Raw Model Probability",
+    "Signal Tier", "FVG Revisited", "Time Taken (Mins)",
+    "Wait_After_Cross_Mins", "FVG_to_Cross_Mins", "Total_Setup_Mins",
+    "Dist_in_ATR", "Gap_in_ATR", "Wick_in_ATR", "SMA20_Slope_ATR",
+    "RSI_Exhaustion", "SMA_3m_20_50_Pct", "SMA_3m20_5m50_Pct",
+    "SMA_3m50_5m50_Pct", "Gap_to_3mSpread_Ratio", "Gap_to_5mSpread_Ratio",
+    "Hour_Sin", "Hour_Cos", "Trend_Bullish",
+    "FVG GAP", "3min 20 SMA", "3min 50 SMA", "5min 50 SMA",
+    "Trend", "Selected Model", "ML Status"
+]
+tracked_alerts = []  # Holds alerts currently inside their 60-minute window
+tracked_lock = threading.Lock()
+
+
+
 MODEL_PATHS = {
     "EUR_JPY": ["fvg_revisit_model_EUR_JPY.joblib", "fvg_revisit_model.joblib"],
     "GBP_JPY": ["fvg_revisit_model_GBP_JPY.joblib"]
@@ -115,6 +139,170 @@ def update_ml_status_badge():
         )
     app_state["ml_status"] = "Both pair models checked"
 
+
+# ===================================
+# LIVE FVG REVISIT TRACKER & REPORT
+# ===================================
+def log_revisit_outcome(record: dict):
+    file_exists = os.path.exists(REVISIT_LOG_FILE) and os.path.getsize(REVISIT_LOG_FILE) > 0
+    with open(REVISIT_LOG_FILE, "a", newline="") as f:
+        writer = csv.DictWriter(
+            f,
+            fieldnames=REVISIT_LOG_COLUMNS,
+            extrasaction="ignore",
+            restval=""
+        )
+        if not file_exists:
+            writer.writeheader()
+        writer.writerow(record)
+
+def check_tracked_alerts():
+    """Checks open alerts against OANDA M1 candles to match training label logic."""
+    with tracked_lock:
+        alerts_snapshot = list(tracked_alerts)
+    if not alerts_snapshot:
+        return
+
+    now_utc = pd.Timestamp.now(tz="UTC")
+    symbols_needed = {alert["symbol"] for alert in alerts_snapshot}
+    candles_by_symbol = {}
+
+    for sym in symbols_needed:
+        # Fetch 65 completed M1 candles (covers a full 60-minute window)
+        df_1m = get_oanda_candles("M1", count=65, symbol=sym)
+        if not df_1m.empty:
+            candles_by_symbol[sym] = df_1m[df_1m["Complete"]].sort_index()
+
+    closed_alerts = []
+    for alert in alerts_snapshot:
+        completed_1m = candles_by_symbol.get(alert["symbol"])
+        if completed_1m is None or completed_1m.empty:
+            continue
+
+        # Only inspect M1 candles strictly at or after alert_close_time
+        window = completed_1m.loc[
+            (completed_1m.index >= alert["alert_close_time"]) &
+            (completed_1m.index < alert["expires_at"])
+        ]
+
+        revisited = False
+        revisit_mins = None
+
+        for m1_time, row in window.iterrows():
+            hit_bearish = alert["fvg_type"] == "Bearish FVG" and row["High"] >= alert["fvg_bottom"]
+            hit_bullish = alert["fvg_type"] == "Bullish FVG" and row["Low"] <= alert["fvg_top"]
+            if hit_bearish or hit_bullish:
+                revisited = True
+                revisit_mins = round(
+                    ((m1_time + pd.Timedelta(minutes=1)) - alert["alert_close_time"]).total_seconds() / 60.0,
+                    2
+                )
+                break
+
+        # Finalize if it revisited OR the 60-minute window (+15s close buffer) has passed
+        if revisited or now_utc >= alert["expires_at"] + pd.Timedelta(seconds=15):
+            ml_prob_val = alert["ml_prob"]
+            ml_prob_str = f"{ml_prob_val:.1%}" if pd.notna(ml_prob_val) else "N/A"
+            outcome = {
+                **alert["features"],  # Saves every ML feature for audit
+                "Alert Time (UTC)": alert["alert_close_time"].strftime("%Y-%m-%d %H:%M:%S"),
+                "Symbol": alert["symbol"],
+                "Direction": alert["alert_label"],
+                "FVG Type": alert["fvg_type"],
+                "FVG Bottom": alert["fvg_bottom"],
+                "FVG Top": alert["fvg_top"],
+                "ML Prob": round(ml_prob_val, 4) if pd.notna(ml_prob_val) else "",
+                "Signal Tier": alert["confidence_tier"],
+                "FVG Revisited": revisited,
+                "Time Taken (Mins)": revisit_mins if revisit_mins is not None else "",
+            }
+            log_revisit_outcome(outcome)
+            log_msg(
+                f"[{alert['symbol']}] Tracked alert closed | "
+                f"Revisited: {revisited} | Time: {revisit_mins}m | ML Prob was: {ml_prob_str}"
+            )
+            closed_alerts.append(alert)
+
+    if closed_alerts:
+        with tracked_lock:
+            for alert in closed_alerts:
+                if alert in tracked_alerts:
+                    tracked_alerts.remove(alert)
+
+def get_revisit_report(limit=40):
+    """Builds summary stats + active/completed alert rows for the dashboard."""
+    now_utc = pd.Timestamp.now(tz="UTC")
+    active_rows = []
+    with tracked_lock:
+        for alert in tracked_alerts:
+            mins_left = max(0, int(round((alert["expires_at"] - now_utc).total_seconds() / 60.0)))
+            ml_prob_val = alert["ml_prob"]
+            active_rows.append({
+                "alert_time": alert["alert_close_time"].strftime("%Y-%m-%d %H:%M:%S"),
+                "symbol": alert["symbol"],
+                "direction": alert["alert_label"],
+                "fvg_type": alert["fvg_type"],
+                "fvg_zone": f"{alert['fvg_bottom']:.3f} - {alert['fvg_top']:.3f}",
+                "ml_prob": round(float(ml_prob_val) * 100.0, 1) if pd.notna(ml_prob_val) else None,
+                "tier": alert["confidence_tier"],
+                "status": "TRACKING",
+                "mins_left": mins_left,
+                "time_taken": None
+            })
+
+    completed_all = []
+    if os.path.exists(REVISIT_LOG_FILE) and os.path.getsize(REVISIT_LOG_FILE) > 0:
+        try:
+            with open(REVISIT_LOG_FILE, "r", newline="") as f:
+                reader = csv.DictReader(f)
+                for row in reader:
+                    revisited_bool = str(row.get("FVG Revisited", "")).strip().lower() == "true"
+                    try:
+                        ml_pct = round(float(row.get("ML Prob", "")) * 100.0, 1)
+                    except (ValueError, TypeError):
+                        ml_pct = None
+                    try:
+                        fvg_zone = f"{float(row.get('FVG Bottom', 0)):.3f} - {float(row.get('FVG Top', 0)):.3f}"
+                    except (ValueError, TypeError):
+                        fvg_zone = "--"
+                    time_taken_raw = str(row.get("Time Taken (Mins)", "")).strip()
+                    completed_all.append({
+                        "alert_time": row.get("Alert Time (UTC)", "--"),
+                        "symbol": row.get("Symbol", "--"),
+                        "direction": row.get("Direction", "--"),
+                        "fvg_type": row.get("FVG Type", "--"),
+                        "fvg_zone": fvg_zone,
+                        "ml_prob": ml_pct,
+                        "tier": row.get("Signal Tier", "--"),
+                        "status": "REVISITED" if revisited_bool else "MISSED",
+                        "revisited": revisited_bool,
+                        "time_taken": time_taken_raw if time_taken_raw else None
+                    })
+        except Exception as exc:
+            log_msg(f"Error reading revisit report CSV: {exc}")
+
+    total = len(completed_all)
+    revisited_count = sum(1 for r in completed_all if r["revisited"])
+    missed_count = total - revisited_count
+    win_rate = round((revisited_count / total) * 100.0, 1) if total > 0 else None
+    valid_probs = [r["ml_prob"] for r in completed_all if r["ml_prob"] is not None]
+    avg_ml_prob = round(sum(valid_probs) / len(valid_probs), 1) if valid_probs else None
+
+    recent_history = list(reversed(completed_all))[:limit]
+
+    return {
+        "summary": {
+            "active_count": len(active_rows),
+            "total": total,
+            "revisited": revisited_count,
+            "missed": missed_count,
+            "win_rate": win_rate,
+            "avg_ml_prob": avg_ml_prob
+        },
+        "active": active_rows,
+        "history": recent_history
+    }
+# ==================================
 
 def initialise_alert_db():
     """Create/migrate the SQLite de-duplication table with a 30-minute TTL."""
@@ -227,10 +415,10 @@ def evaluate_pair_ml_setup(symbol, setup, fvg, completed_3m, alert_close_time):
         fvg_revisit_model_GBP_JPY.joblib
 
     Uses:
-        - Selected XGBoost or Random Forest model
-        - Isotonic probability calibration
-        - Exact 16 training features
-        - Calibration-derived confidence thresholds
+- Selected XGBoost or Random Forest model
+- Isotonic probability calibration
+- Exact 16 training features
+- Calibration-derived confidence thresholds
 
     Returns:
         (
@@ -245,8 +433,7 @@ def evaluate_pair_ml_setup(symbol, setup, fvg, completed_3m, alert_close_time):
         If the model is unavailable or prediction fails, NaN is returned.
     """
 
-    import numpy as np
-    import pandas as pd
+
 
     # =========================================================
     # 1. GET THE CORRECT MODEL BUNDLE
@@ -1312,6 +1499,19 @@ def process_pair(symbol):
                 pending_crossings[symbol].pop(key, None)
                 pair_status[symbol]["last_alert"] = datetime.now(
                     ZoneInfo("Europe/London")).strftime("%Y-%m-%d %H:%M:%S UK")
+                with tracked_lock:
+                    tracked_alerts.append({
+                        "symbol": symbol,
+                        "alert_label": setup["alert_label"],
+                        "fvg_type": fvg["type"],
+                        "fvg_bottom": fvg["bottom"],
+                        "fvg_top": fvg["top"],
+                        "alert_close_time": alert_close_time,
+                        "expires_at": alert_close_time + pd.Timedelta(minutes=60),
+                        "ml_prob": probability,
+                        "confidence_tier": tier,
+                        "features": features
+                    })
                 log_msg(f"[{symbol}] Telegram alert sent once | {fvg['type']} | score={raw_score:.3f}")
             else:
                 update_setup_status(setup_id, "failed")
@@ -1347,6 +1547,11 @@ def run_fvg_scanner():
                 except Exception as exc:
                     pair_status[pair]["scanner_status"] = "Scanner error"
                     log_msg(f"[{pair}] Scanner error: {type(exc).__name__}: {exc}")
+
+        try:
+            check_tracked_alerts()
+        except Exception as exc:
+            log_msg(f"Revisit tracker error: {type(exc).__name__}: {exc}")
 
         elapsed = time.monotonic() - cycle_start
         time.sleep(max(1, SCAN_INTERVAL - elapsed))
@@ -1618,6 +1823,7 @@ HTML_TEMPLATE = """
             justify-content: space-between;
             gap: 12px;
             margin-bottom: 18px;
+            flex-wrap: wrap;
         }
 
         .panel-title {
@@ -2002,6 +2208,146 @@ HTML_TEMPLATE = """
             }
         }
 
+        /* Live Revisit Report Panel */
+
+        .revisit-panel {
+            margin-top: 22px;
+        }
+
+        .revisit-actions {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            flex-wrap: wrap;
+        }
+
+        .download-btn {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 8px 14px;
+            border-radius: 8px;
+            background: rgba(0, 229, 255, .1);
+            border: 1px solid rgba(0, 229, 255, .28);
+            color: var(--cyan);
+            text-decoration: none;
+            font-size: .74rem;
+            font-weight: 700;
+            letter-spacing: .5px;
+            transition: all .2s ease;
+        }
+
+        .download-btn:hover {
+            background: rgba(0, 229, 255, .18);
+            transform: translateY(-1px);
+        }
+
+        .kpi-grid {
+            display: grid;
+            grid-template-columns: repeat(6, minmax(120px, 1fr));
+            gap: 12px;
+            margin-bottom: 18px;
+        }
+
+        .kpi-card {
+            background: rgba(5, 12, 24, .72);
+            border: 1px solid var(--border);
+            border-radius: 11px;
+            padding: 13px 15px;
+        }
+
+        .kpi-label {
+            color: var(--muted);
+            font-size: .68rem;
+            letter-spacing: .9px;
+            text-transform: uppercase;
+            margin-bottom: 6px;
+        }
+
+        .kpi-value {
+            font-size: 1.25rem;
+            font-weight: 800;
+            font-variant-numeric: tabular-nums;
+        }
+
+        .revisit-table-wrap {
+            overflow-x: auto;
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            background: rgba(5, 10, 19, .65);
+        }
+
+        .revisit-table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: .78rem;
+            min-width: 780px;
+        }
+
+        .revisit-table th {
+            text-align: left;
+            padding: 12px 14px;
+            color: var(--muted);
+            font-size: .69rem;
+            font-weight: 750;
+            letter-spacing: .9px;
+            text-transform: uppercase;
+            border-bottom: 1px solid var(--border);
+            background: rgba(8, 15, 29, .85);
+        }
+
+        .revisit-table td {
+            padding: 12px 14px;
+            border-bottom: 1px solid var(--border);
+            color: #dbe4f0;
+            font-variant-numeric: tabular-nums;
+        }
+
+        .revisit-table tr:last-child td {
+            border-bottom: none;
+        }
+
+        .revisit-table tbody tr:hover {
+            background: rgba(0, 229, 255, .04);
+        }
+
+        .outcome-badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 4px 10px;
+            border-radius: 999px;
+            font-size: .7rem;
+            font-weight: 800;
+            letter-spacing: .5px;
+            white-space: nowrap;
+        }
+
+        .outcome-revisited {
+            background: rgba(0, 245, 160, .12);
+            color: var(--green);
+            border: 1px solid rgba(0, 245, 160, .3);
+        }
+
+        .outcome-missed {
+            background: rgba(255, 77, 109, .12);
+            color: var(--red);
+            border: 1px solid rgba(255, 77, 109, .3);
+        }
+
+        .outcome-tracking {
+            background: rgba(255, 189, 74, .12);
+            color: var(--yellow);
+            border: 1px solid rgba(255, 189, 74, .3);
+        }
+
+        .empty-report {
+            padding: 26px 16px;
+            text-align: center;
+            color: var(--muted);
+            font-size: .82rem;
+        }
+
         /* Scrollbars */
 
         ::-webkit-scrollbar {
@@ -2050,6 +2396,10 @@ HTML_TEMPLATE = """
             #log-container {
                 min-height: 380px;
                 max-height: 55vh;
+            }
+
+            .kpi-grid {
+                grid-template-columns: repeat(3, minmax(110px, 1fr));
             }
         }
 
@@ -2116,6 +2466,10 @@ HTML_TEMPLATE = """
                 max-height: 55vh;
                 font-size: .72rem;
                 padding: 13px;
+            }
+
+            .kpi-grid {
+                grid-template-columns: repeat(2, minmax(110px, 1fr));
             }
 
             .footer {
@@ -2355,6 +2709,80 @@ HTML_TEMPLATE = """
             </div>
 
         </main>
+
+
+        <!-- LIVE FVG REVISIT REPORT -->
+
+        <section class="panel revisit-panel">
+
+            <div class="panel-heading">
+                <div>
+                    <h2 class="panel-title">Live FVG Revisit Report</h2>
+                    <p style="color:var(--muted);font-size:.75rem;margin-top:5px;">
+                        60-minute M1 verification of sent alerts (live tracking + completed CSV log)
+                    </p>
+                </div>
+
+                <div class="revisit-actions">
+                    <span class="panel-tag">60M TRACKER</span>
+                    <a class="download-btn" href="/api/revisit-log/download">
+                        ⬇ Download CSV
+                    </a>
+                </div>
+            </div>
+
+            <div class="kpi-grid">
+                <div class="kpi-card">
+                    <div class="kpi-label">Tracking Now</div>
+                    <div class="kpi-value" id="kpi-active" style="color:var(--yellow);">0</div>
+                </div>
+                <div class="kpi-card">
+                    <div class="kpi-label">Completed</div>
+                    <div class="kpi-value" id="kpi-total">0</div>
+                </div>
+                <div class="kpi-card">
+                    <div class="kpi-label">Revisited</div>
+                    <div class="kpi-value" id="kpi-revisited" style="color:var(--green);">0</div>
+                </div>
+                <div class="kpi-card">
+                    <div class="kpi-label">Missed</div>
+                    <div class="kpi-value" id="kpi-missed" style="color:var(--red);">0</div>
+                </div>
+                <div class="kpi-card">
+                    <div class="kpi-label">Live Hit Rate</div>
+                    <div class="kpi-value" id="kpi-winrate" style="color:var(--cyan);">--</div>
+                </div>
+                <div class="kpi-card">
+                    <div class="kpi-label">Avg ML Prob</div>
+                    <div class="kpi-value" id="kpi-avgprob" style="color:var(--purple);">--</div>
+                </div>
+            </div>
+
+            <div class="revisit-table-wrap">
+                <table class="revisit-table">
+                    <thead>
+                        <tr>
+                            <th>Alert Time (UTC)</th>
+                            <th>Pair</th>
+                            <th>Setup</th>
+                            <th>FVG Zone</th>
+                            <th>ML Prob</th>
+                            <th>Signal Tier</th>
+                            <th>Outcome</th>
+                            <th>Time Taken</th>
+                        </tr>
+                    </thead>
+                    <tbody id="revisit-table-body">
+                        <tr>
+                            <td colspan="8" class="empty-report">
+                                No tracked or completed alerts yet. Outcomes will appear here automatically.
+                            </td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+
+        </section>
 
 
         <!-- FOOTER -->
@@ -2604,6 +3032,85 @@ HTML_TEMPLATE = """
         }
 
 
+        // RENDER LIVE REVISIT REPORT
+
+        function renderRevisitReport(report) {
+
+            if (!report || !report.summary) return;
+
+            const s = report.summary;
+            document.getElementById('kpi-active').innerText = s.active_count ?? 0;
+            document.getElementById('kpi-total').innerText = s.total ?? 0;
+            document.getElementById('kpi-revisited').innerText = s.revisited ?? 0;
+            document.getElementById('kpi-missed').innerText = s.missed ?? 0;
+            document.getElementById('kpi-winrate').innerText =
+                s.win_rate !== null && s.win_rate !== undefined ? `${s.win_rate}%` : '--';
+            document.getElementById('kpi-avgprob').innerText =
+                s.avg_ml_prob !== null && s.avg_ml_prob !== undefined ? `${s.avg_ml_prob}%` : '--';
+
+            const tbody = document.getElementById('revisit-table-body');
+            const rows = [...(report.active || []), ...(report.history || [])];
+
+            if (rows.length === 0) {
+                tbody.innerHTML = `
+                    <tr>
+                        <td colspan="8" class="empty-report">
+                            No tracked or completed alerts yet. Outcomes will appear here automatically.
+                        </td>
+                    </tr>
+                `;
+                return;
+            }
+
+            tbody.innerHTML = rows.map(row => {
+                const probText =
+                    row.ml_prob !== null && row.ml_prob !== undefined
+                        ? `${row.ml_prob}%`
+                        : 'N/A';
+
+                let badgeHtml = '';
+                let timeText = '--';
+
+                if (row.status === 'TRACKING') {
+                    badgeHtml = `
+                        <span class="outcome-badge outcome-tracking">
+                            <span class="status-dot warning" style="width:6px;height:6px;"></span>
+                            TRACKING (${row.mins_left}m left)
+                        </span>
+                    `;
+                    timeText = 'In progress';
+                } else if (row.status === 'REVISITED') {
+                    badgeHtml = `
+                        <span class="outcome-badge outcome-revisited">
+                            ✅ REVISITED
+                        </span>
+                    `;
+                    timeText = row.time_taken ? `${row.time_taken} min` : '--';
+                } else {
+                    badgeHtml = `
+                        <span class="outcome-badge outcome-missed">
+                            ❌ MISSED
+                        </span>
+                    `;
+                    timeText = '60m+';
+                }
+
+                return `
+                    <tr>
+                        <td>${row.alert_time || '--'}</td>
+                        <td><strong>${row.symbol || '--'}</strong></td>
+                        <td>${row.direction || '--'}</td>
+                        <td>${row.fvg_type || '--'}<br><span style="color:var(--muted);font-size:.72rem;">${row.fvg_zone || '--'}</span></td>
+                        <td><strong>${probText}</strong></td>
+                        <td>${row.tier || '--'}</td>
+                        <td>${badgeHtml}</td>
+                        <td>${timeText}</td>
+                    </tr>
+                `;
+            }).join('');
+        }
+
+
         // UPDATE STATUS INDICATORS
 
         function updateStatusDot(dotId, status, isHealthy) {
@@ -2719,6 +3226,10 @@ HTML_TEMPLATE = """
                         data.state.symbol
                     );
 
+                    // Live Revisit Report
+
+                    renderRevisitReport(data.revisit_report);
+
 
                     // Logs - preserve user's scroll position
 
@@ -2774,7 +3285,23 @@ def api_data():
     app_state["m5_trend"] = selected_status["m5_trend"]
     app_state["ml_status"] = selected_status["ml_status"]
     app_state["todays_news"] = get_todays_pair_news(selected, buffer_minutes=5)
-    return jsonify({"state": app_state, "pairs": pair_status, "logs": list(system_logs)})
+    return jsonify({
+        "state": app_state,
+        "pairs": pair_status,
+        "logs": list(system_logs),
+        "revisit_report": get_revisit_report()
+    })
+
+@app.route('/api/revisit-log/download')
+def download_revisit_log():
+    if not os.path.exists(REVISIT_LOG_FILE):
+        return "No revisit outcomes logged yet.", 404
+    return send_file(
+        REVISIT_LOG_FILE,
+        mimetype="text/csv",
+        as_attachment=True,
+        download_name="live_revisit_log.csv"
+    )
 
 
 @app.route('/api/settings', methods=['POST'])
