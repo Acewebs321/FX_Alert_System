@@ -1,11 +1,10 @@
-
-
 import requests
 import pandas as pd
 import numpy as np
 import time
 import os
 import csv
+import shutil
 
 import threading
 import sqlite3
@@ -16,24 +15,26 @@ from collections import deque
 from flask import Flask, jsonify, request, render_template_string, send_file
 
 
+# ==============================
+# CREDENTIAL PLACEHOLDERS
+# ==============================
+# Replace the placeholder strings below or export the matching environment variables.
+OANDA_TOKEN = os.getenv("OANDA_TOKEN", "56c3289f164a1a64b30de44241b6ec5a-4aa1d8f08ad01339e4ee2f4d6be3d7c9")
+OANDA_URL = "https://api-fxpractice.oanda.com"
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "8641583463:AAGrsLR0Xmf-fOd3FXafjC8lbqUiqCasZGM")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "1110417286")
 
+
+def _is_placeholder(value):
+    return (not value) or str(value).startswith("YOUR_")
+
+
+# ==============================
 # CONFIGURATION & GLOBAL STATE
 # ==============================
 # Both pairs are scanned independently with their own ML model when available.
 app_state = {
     "symbol": "EUR_JPY",  # Dashboard display selection only; both pairs are always scanned.
-    "oanda_health": "Waiting...", "telegram_health": "Waiting...",
-    "scanner_status": "Starting up...", "m5_trend": "Unknown",
-    "ml_status": "Checking model...", "todays_news": [], "pairs": {}
-}
-
-
-
-# CONFIGURATION & GLOBAL STATE
-# ==============================
-# Locked to EUR_JPY for the EUR_JPY-trained ML Revisit Model
-app_state = {
-    "symbol": "EUR_JPY",
     "oanda_health": "Waiting...",
     "telegram_health": "Waiting...",
     "scanner_status": "Starting up...",
@@ -42,13 +43,6 @@ app_state = {
     "todays_news": []
 }
 
-
-
-OANDA_URL = "https://api-fxpractice.oanda.com"
-OANDA_URL = "https://api-fxpractice.oanda.com"
-TELEGRAM_TOKEN = "8641583463:AAGrsLR0Xmf-fOd3FXafjC8lbqUiqCasZGM"
-TELEGRAM_CHAT_ID ="1110417286"
-OANDA_TOKEN = "56c3289f164a1a64b30de44241b6ec5a-4aa1d8f08ad01339e4ee2f4d6be3d7c9"
 # Supports both EUR_JPY and GBP_JPY with dedicated pair-specific ML models/thresholds
 AVAILABLE_PAIRS = ["EUR_JPY", "GBP_JPY"]
 SCAN_INTERVAL = 20
@@ -57,16 +51,34 @@ M3_SMA_PERIOD = 20
 M5_SMA_PERIOD = 50
 FVG_LOOKAHEAD = 10
 M5_CACHE_SECONDS = 60
+REVISIT_HORIZON_MINUTES = 60
+UK_SESSION_START_HOUR = 7
+UK_SESSION_END_HOUR = 20
+CLIP_PROB_MIN = 1e-4
+CAL_PROB_MIN = 1e-6
 
 MAX_SETUP_AGE_SECONDS = 30 * 60  # Never retain/act on a setup older than 30 minutes.
 DB_CLEANUP_INTERVAL_SECONDS = 5 * 60
-ALERT_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "alert_deduplication.sqlite3")
-REVISIT_LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "live_revisit_log.csv")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+ALERT_DB_PATH = os.path.join(BASE_DIR, "alert_deduplication.sqlite3")
+REVISIT_LOG_FILE = os.path.join(BASE_DIR, "live_revisit_log.csv")
+
+# Model feature schema: identical (names and order) to FEATURES in the training script.
+MODEL_FEATURES = [
+    "Wait_After_Cross_Mins", "FVG_to_Cross_Mins",
+    "Dist_in_ATR", "Gap_in_ATR", "Wick_in_ATR", "SMA20_Slope_ATR", "RSI_Exhaustion",
+    "SMA_3m_20_50_Pct", "SMA_3m20_5m50_Pct", "SMA_3m50_5m50_Pct",
+    "Gap_to_3mSpread_Ratio", "Gap_to_5mSpread_Ratio",
+    "Hour_Sin", "Hour_Cos", "Trend_Bullish",
+]
+EXPECTED_BUNDLE_VERSION = 3
+
 REVISIT_LOG_COLUMNS = [
+    "Setup ID",
     "Alert Time (UTC)", "Symbol", "Direction", "FVG Type",
     "FVG Bottom", "FVG Top", "ML Prob", "Raw Model Probability",
     "Signal Tier", "FVG Revisited", "Time Taken (Mins)",
-    "Wait_After_Cross_Mins", "FVG_to_Cross_Mins", "Total_Setup_Mins",
+    "Wait_After_Cross_Mins", "FVG_to_Cross_Mins",
     "Dist_in_ATR", "Gap_in_ATR", "Wick_in_ATR", "SMA20_Slope_ATR",
     "RSI_Exhaustion", "SMA_3m_20_50_Pct", "SMA_3m20_5m50_Pct",
     "SMA_3m50_5m50_Pct", "Gap_to_3mSpread_Ratio", "Gap_to_5mSpread_Ratio",
@@ -76,12 +88,18 @@ REVISIT_LOG_COLUMNS = [
 ]
 tracked_alerts = []  # Holds alerts currently inside their 60-minute window
 tracked_lock = threading.Lock()
-
-
+revisit_log_lock = threading.RLock()
 
 MODEL_PATHS = {
-    "EUR_JPY": ["fvg_revisit_model_EUR_JPY.joblib", "fvg_revisit_model.joblib"],
-    "GBP_JPY": ["fvg_revisit_model_GBP_JPY.joblib"]
+    "EUR_JPY": [
+        os.path.join(BASE_DIR, "models", "fvg_revisit_model_EUR_JPY.joblib"),
+        os.path.join(BASE_DIR, "fvg_revisit_model_EUR_JPY.joblib"),
+        os.path.join(BASE_DIR, "fvg_revisit_model.joblib"),
+    ],
+    "GBP_JPY": [
+        os.path.join(BASE_DIR, "models", "fvg_revisit_model_GBP_JPY.joblib"),
+        os.path.join(BASE_DIR, "fvg_revisit_model_GBP_JPY.joblib"),
+    ]
 }
 PAIR_DEFAULTS = {
     "EUR_JPY": {"q25_gap": 0.006, "q50_gap": 0.012, "q75_gap": 0.024},
@@ -104,6 +122,7 @@ MAX_LOGS = 100
 system_logs = deque(maxlen=MAX_LOGS)
 app = Flask(__name__)
 
+
 # ==============================
 # LOGGING SYSTEM
 # ==============================
@@ -113,23 +132,104 @@ def log_msg(msg: str):
     print(formatted_msg, flush=True)
     system_logs.append(formatted_msg)
 
+
+def _to_utc_timestamp(value, field_name="timestamp"):
+    if value is None or pd.isna(value):
+        raise ValueError(f"{field_name} is missing.")
+    timestamp = pd.Timestamp(value)
+    if timestamp.tzinfo is None:
+        return timestamp.tz_localize("UTC")
+    return timestamp.tz_convert("UTC")
+
+
 # ==============================
 # ML MODEL LOADER & PREDICTOR
 # ==============================
+def validate_model_bundle(symbol, bundle):
+    """Strict schema check against the training script's bundle (bundle_version 3)."""
+    if not isinstance(bundle, dict):
+        raise ValueError("Model bundle is not a dictionary.")
+    if bundle.get("bundle_version") != EXPECTED_BUNDLE_VERSION:
+        raise ValueError(
+            f"Incompatible model version {bundle.get('bundle_version')}. "
+            f"Expected bundle_version={EXPECTED_BUNDLE_VERSION}. Retrain the model."
+        )
+    if bundle.get("symbol") != symbol:
+        raise ValueError(f"Model symbol mismatch: {bundle.get('symbol')}")
+
+    features = bundle.get("features")
+    if list(features or []) != MODEL_FEATURES:
+        raise ValueError("Model feature names/order do not match the updated training script.")
+
+    model = bundle.get("model")
+    calibrator = bundle.get("calibrator")
+    if model is None:
+        raise ValueError("Model estimator is missing.")
+    if calibrator is None:
+        raise ValueError("Probability calibrator is missing.")
+    if not hasattr(model, "predict_proba"):
+        raise ValueError("The model does not support predict_proba().")
+    if not hasattr(calibrator, "predict_proba"):
+        raise ValueError("The Platt calibrator does not support predict_proba().")
+
+    for key in ("clip_lower", "clip_upper"):
+        bounds = bundle.get(key)
+        if not isinstance(bounds, dict):
+            raise ValueError(f"Bundle is missing '{key}'.")
+        missing = [name for name in MODEL_FEATURES if name not in bounds]
+        if missing:
+            raise ValueError(f"Bundle '{key}' is missing features: {missing}")
+
+    cutoffs = bundle.get("cutoffs") or {}
+    for key in ("p30_cutoff", "p50_cutoff", "p70_cutoff", "p85_cutoff"):
+        if cutoffs.get(key) is None:
+            raise ValueError("Model bundle is missing confidence cutoffs.")
+
+    if int(bundle.get("revisit_horizon_minutes", -1)) != REVISIT_HORIZON_MINUTES:
+        raise ValueError(
+            f"Model horizon {bundle.get('revisit_horizon_minutes')} != "
+            f"live tracker horizon {REVISIT_HORIZON_MINUTES}."
+        )
+
+    params = bundle.get("setup_parameters")
+    if isinstance(params, dict):
+        expected = {
+            "m3_sma_period": M3_SMA_PERIOD,
+            "m5_sma_period": M5_SMA_PERIOD,
+            "fvg_lookback": FVG_LOOKBACK,
+            "fvg_lookahead": FVG_LOOKAHEAD,
+        }
+        for key, value in expected.items():
+            if key in params and params[key] != value:
+                raise ValueError(f"Setup parameter mismatch for {key}: bundle={params[key]} live={value}")
+
+    session = bundle.get("session")
+    if isinstance(session, dict):
+        if (session.get("timezone", "Europe/London") != "Europe/London"
+                or session.get("start_hour", UK_SESSION_START_HOUR) != UK_SESSION_START_HOUR
+                or session.get("end_hour", UK_SESSION_END_HOUR) != UK_SESSION_END_HOUR):
+            raise ValueError("Session definition in the bundle does not match the live scanner.")
+    return True
+
+
 def load_ml_models():
-    loaded_pairs = []
     for pair, candidate_files in MODEL_PATHS.items():
         ml_bundles[pair] = None
         for path in candidate_files:
-            if os.path.exists(path):
-                try:
-                    ml_bundles[pair] = joblib.load(path)
-                    loaded_pairs.append(f"{pair} ({path})")
-                    log_msg(f"Loaded ML model for {pair} from {path}.")
-                    break
-                except Exception as e:
-                    log_msg(f"Error loading {path} for {pair}: {e}")
+            if not os.path.exists(path):
+                continue
+            try:
+                bundle = joblib.load(path)
+                validate_model_bundle(pair, bundle)
+                ml_bundles[pair] = bundle
+                log_msg(f"Loaded ML model for {pair} from {path} "
+                        f"(bundle_version={bundle.get('bundle_version')}, "
+                        f"model={bundle.get('model_name', 'unknown')}).")
+                break
+            except Exception as e:
+                log_msg(f"Error loading {path} for {pair}: {type(e).__name__}: {e}")
     update_ml_status_badge()
+
 
 def update_ml_status_badge():
     for pair in AVAILABLE_PAIRS:
@@ -140,21 +240,112 @@ def update_ml_status_badge():
     app_state["ml_status"] = "Both pair models checked"
 
 
+def _logit(p):
+    p = np.clip(np.asarray(p, dtype=float), CLIP_PROB_MIN, 1 - CLIP_PROB_MIN)
+    return np.log(p / (1.0 - p)).reshape(-1, 1)
+
+
+def _calibrate(calibrator, p_raw):
+    return np.clip(calibrator.predict_proba(_logit(p_raw))[:, 1], CAL_PROB_MIN, 1 - CAL_PROB_MIN)
+
+
+def _tier_for(probability, cutoffs):
+    if probability >= cutoffs["p85_cutoff"]:
+        return "ULTRA CONVICTION (Top 15%)"
+    if probability >= cutoffs["p70_cutoff"]:
+        return "HIGH CONVICTION (Top 30%)"
+    if probability >= cutoffs["p50_cutoff"]:
+        return "STRONG SETUP (Top 50%)"
+    if probability >= cutoffs["p30_cutoff"]:
+        return "MODERATE SETUP (Top 70%)"
+    return "LOWER REVISIT PROBABILITY"
+
+
 # ===================================
 # LIVE FVG REVISIT TRACKER & REPORT
 # ===================================
-def log_revisit_outcome(record: dict):
-    file_exists = os.path.exists(REVISIT_LOG_FILE) and os.path.getsize(REVISIT_LOG_FILE) > 0
-    with open(REVISIT_LOG_FILE, "a", newline="") as f:
-        writer = csv.DictWriter(
-            f,
-            fieldnames=REVISIT_LOG_COLUMNS,
-            extrasaction="ignore",
-            restval=""
-        )
-        if not file_exists:
+def _revisit_row_key(row):
+    """Unique key per setup. New rows use Setup ID; legacy rows fall back to a composite key."""
+    setup_id = str(row.get("Setup ID", "") or "").strip()
+    if setup_id:
+        return "id|" + setup_id
+    return "legacy|" + "|".join(
+        str(row.get(k, "") or "").strip()
+        for k in ("Symbol", "Alert Time (UTC)", "FVG Type", "FVG Bottom", "FVG Top")
+    )
+
+
+def _read_revisit_rows():
+    if not os.path.exists(REVISIT_LOG_FILE) or os.path.getsize(REVISIT_LOG_FILE) == 0:
+        return [], []
+    with open(REVISIT_LOG_FILE, "r", newline="") as f:
+        reader = csv.DictReader(f)
+        fieldnames = list(reader.fieldnames or [])
+        rows = list(reader)
+    return fieldnames, rows
+
+
+def ensure_revisit_log_schema():
+    """Migrate the CSV header to the current schema and drop duplicate setup rows."""
+    with revisit_log_lock:
+        fieldnames, rows = _read_revisit_rows()
+        if not fieldnames:
+            return
+        seen = set()
+        deduped = []
+        for row in rows:
+            key = _revisit_row_key(row)
+            if key in seen:
+                continue
+            seen.add(key)
+            deduped.append(row)
+
+        header_ok = fieldnames == REVISIT_LOG_COLUMNS
+        if header_ok and len(deduped) == len(rows):
+            return
+
+        if not header_ok:
+            backup_path = REVISIT_LOG_FILE + ".legacy.bak"
+            if not os.path.exists(backup_path):
+                try:
+                    shutil.copy2(REVISIT_LOG_FILE, backup_path)
+                except OSError as exc:
+                    log_msg(f"Could not back up legacy revisit log: {exc}")
+
+        temp_path = REVISIT_LOG_FILE + ".tmp"
+        with open(temp_path, "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=REVISIT_LOG_COLUMNS,
+                                    extrasaction="ignore", restval="")
             writer.writeheader()
-        writer.writerow(record)
+            for row in deduped:
+                writer.writerow(row)
+        os.replace(temp_path, REVISIT_LOG_FILE)
+        removed = len(rows) - len(deduped)
+        log_msg(f"Revisit log normalised: schema_migrated={not header_ok}, duplicates_removed={removed}.")
+
+
+def log_revisit_outcome(record: dict):
+    """Append one row per unique setup. Returns True if written, False if duplicate."""
+    with revisit_log_lock:
+        ensure_revisit_log_schema()
+        key = _revisit_row_key(record)
+        _, existing = _read_revisit_rows()
+        if any(_revisit_row_key(row) == key for row in existing):
+            return False
+
+        file_exists = os.path.exists(REVISIT_LOG_FILE) and os.path.getsize(REVISIT_LOG_FILE) > 0
+        with open(REVISIT_LOG_FILE, "a", newline="") as f:
+            writer = csv.DictWriter(
+                f,
+                fieldnames=REVISIT_LOG_COLUMNS,
+                extrasaction="ignore",
+                restval=""
+            )
+            if not file_exists:
+                writer.writeheader()
+            writer.writerow(record)
+        return True
+
 
 def check_tracked_alerts():
     """Checks open alerts against OANDA M1 candles to match training label logic."""
@@ -205,6 +396,7 @@ def check_tracked_alerts():
             ml_prob_str = f"{ml_prob_val:.1%}" if pd.notna(ml_prob_val) else "N/A"
             outcome = {
                 **alert["features"],  # Saves every ML feature for audit
+                "Setup ID": alert.get("setup_id", ""),
                 "Alert Time (UTC)": alert["alert_close_time"].strftime("%Y-%m-%d %H:%M:%S"),
                 "Symbol": alert["symbol"],
                 "Direction": alert["alert_label"],
@@ -216,18 +408,26 @@ def check_tracked_alerts():
                 "FVG Revisited": revisited,
                 "Time Taken (Mins)": revisit_mins if revisit_mins is not None else "",
             }
-            log_revisit_outcome(outcome)
-            log_msg(
-                f"[{alert['symbol']}] Tracked alert closed | "
-                f"Revisited: {revisited} | Time: {revisit_mins}m | ML Prob was: {ml_prob_str}"
-            )
+            written = log_revisit_outcome(outcome)
+            if written:
+                log_msg(
+                    f"[{alert['symbol']}] Tracked alert closed | "
+                    f"Revisited: {revisited} | Time: {revisit_mins}m | ML Prob was: {ml_prob_str}"
+                )
+            else:
+                log_msg(
+                    f"[{alert['symbol']}] Tracked alert closed; setup already logged, "
+                    f"duplicate row skipped."
+                )
             closed_alerts.append(alert)
 
     if closed_alerts:
         with tracked_lock:
-            for alert in closed_alerts:
-                if alert in tracked_alerts:
-                    tracked_alerts.remove(alert)
+            tracked_alerts[:] = [
+                a for a in tracked_alerts
+                if not any(a is closed for closed in closed_alerts)
+            ]
+
 
 def get_revisit_report(limit=40):
     """Builds summary stats + active/completed alert rows for the dashboard."""
@@ -251,35 +451,39 @@ def get_revisit_report(limit=40):
             })
 
     completed_all = []
-    if os.path.exists(REVISIT_LOG_FILE) and os.path.getsize(REVISIT_LOG_FILE) > 0:
-        try:
-            with open(REVISIT_LOG_FILE, "r", newline="") as f:
-                reader = csv.DictReader(f)
-                for row in reader:
-                    revisited_bool = str(row.get("FVG Revisited", "")).strip().lower() == "true"
-                    try:
-                        ml_pct = round(float(row.get("ML Prob", "")) * 100.0, 1)
-                    except (ValueError, TypeError):
-                        ml_pct = None
-                    try:
-                        fvg_zone = f"{float(row.get('FVG Bottom', 0)):.3f} - {float(row.get('FVG Top', 0)):.3f}"
-                    except (ValueError, TypeError):
-                        fvg_zone = "--"
-                    time_taken_raw = str(row.get("Time Taken (Mins)", "")).strip()
-                    completed_all.append({
-                        "alert_time": row.get("Alert Time (UTC)", "--"),
-                        "symbol": row.get("Symbol", "--"),
-                        "direction": row.get("Direction", "--"),
-                        "fvg_type": row.get("FVG Type", "--"),
-                        "fvg_zone": fvg_zone,
-                        "ml_prob": ml_pct,
-                        "tier": row.get("Signal Tier", "--"),
-                        "status": "REVISITED" if revisited_bool else "MISSED",
-                        "revisited": revisited_bool,
-                        "time_taken": time_taken_raw if time_taken_raw else None
-                    })
-        except Exception as exc:
-            log_msg(f"Error reading revisit report CSV: {exc}")
+    try:
+        with revisit_log_lock:
+            _, csv_rows = _read_revisit_rows()
+        seen_keys = set()
+        for row in csv_rows:
+            key = _revisit_row_key(row)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            revisited_bool = str(row.get("FVG Revisited", "")).strip().lower() == "true"
+            try:
+                ml_pct = round(float(row.get("ML Prob", "")) * 100.0, 1)
+            except (ValueError, TypeError):
+                ml_pct = None
+            try:
+                fvg_zone = f"{float(row.get('FVG Bottom', 0)):.3f} - {float(row.get('FVG Top', 0)):.3f}"
+            except (ValueError, TypeError):
+                fvg_zone = "--"
+            time_taken_raw = str(row.get("Time Taken (Mins)", "")).strip()
+            completed_all.append({
+                "alert_time": row.get("Alert Time (UTC)", "--"),
+                "symbol": row.get("Symbol", "--"),
+                "direction": row.get("Direction", "--"),
+                "fvg_type": row.get("FVG Type", "--"),
+                "fvg_zone": fvg_zone,
+                "ml_prob": ml_pct,
+                "tier": row.get("Signal Tier", "--"),
+                "status": "REVISITED" if revisited_bool else "MISSED",
+                "revisited": revisited_bool,
+                "time_taken": time_taken_raw if time_taken_raw else None
+            })
+    except Exception as exc:
+        log_msg(f"Error reading revisit report CSV: {exc}")
 
     total = len(completed_all)
     revisited_count = sum(1 for r in completed_all if r["revisited"])
@@ -303,6 +507,7 @@ def get_revisit_report(limit=40):
         "history": recent_history
     }
 # ==================================
+
 
 def initialise_alert_db():
     """Create/migrate the SQLite de-duplication table with a 30-minute TTL."""
@@ -406,757 +611,257 @@ def is_fvg_mitigated(df, fvg):
     if fvg["type"] == "Bearish FVG":
         return bool((later["High"] >= fvg["bottom"]).any())
     return bool((later["Low"] <= fvg["top"]).any())
+
+
 def evaluate_pair_ml_setup(symbol, setup, fvg, completed_3m, alert_close_time):
     """
-    Updated FX Pulse ML prediction function.
+    Live ML prediction with 100% schema parity to the training script
+    (bundle_version 3, single regularised XGBoost, Platt calibration).
 
-    Compatible with the new training script:
-        fvg_revisit_model_EUR_JPY.joblib
-        fvg_revisit_model_GBP_JPY.joblib
+    Parity rules:
+      * 15 features, same names/order as FEATURES (no Total_Setup_Mins).
+      * Crossing / FVG / alert timestamps are all CANDLE CLOSE times (open + 3 min),
+        exactly as written to the training dataset.
+      * Last row of completed_3m must be the alert candle (alert close = open + 3 min).
+      * 5min 50 SMA is the M5 SMA50 of the last M5 candle closed at/before the alert close.
+      * Gap/SMA-spread ratios use eps = |SMA20| * 1e-6.
+      * Features are clipped to the bundle's training quantile bounds before predict_proba.
+      * Calibration: Platt LogisticRegression on logit(raw) with 1e-4 clipping.
 
-    Uses:
-- Selected XGBoost or Random Forest model
-- Isotonic probability calibration
-- Exact 16 training features
-- Calibration-derived confidence thresholds
-
-    Returns:
-        (
-            calibrated_revisit_probability,
-            raw_model_probability,
-            confidence_tier,
-            feature_summary
-        )
-
-    IMPORTANT:
-        No empirical probability fallback is used.
-        If the model is unavailable or prediction fails, NaN is returned.
+    Returns (calibrated_probability, raw_model_probability, confidence_tier, feature_summary).
+    No empirical fallback: if anything fails NaN is returned.
     """
-
-
-
-    # =========================================================
-    # 1. GET THE CORRECT MODEL BUNDLE
-    # =========================================================
-
     symbol = str(symbol).strip().upper().replace("/", "_")
-
     bundle = ml_bundles.get(symbol)
 
     def model_unavailable(reason, feature_summary=None):
-
         summary = dict(feature_summary or {})
         summary["ML Status"] = "MODEL UNAVAILABLE"
         summary["ML Error"] = str(reason)
-
-        log_msg(
-            f"[{symbol}] ML prediction unavailable: {reason}"
-        )
-
-        return (
-            float("nan"),
-            float("nan"),
-            "⚠️ MODEL UNAVAILABLE",
-            summary
-        )
+        log_msg(f"[{symbol}] ML prediction unavailable: {reason}")
+        return (float("nan"), float("nan"), "⚠️ MODEL UNAVAILABLE", summary)
 
     if bundle is None:
-        return model_unavailable(
-            f"No trained model loaded for {symbol}"
-        )
+        return model_unavailable(f"No trained model loaded for {symbol}")
 
     try:
+        # -----------------------------------------------------
+        # 1. Validate bundle
+        # -----------------------------------------------------
+        validate_model_bundle(symbol, bundle)
+        model = bundle["model"]
+        calibrator = bundle["calibrator"]
+        features = list(MODEL_FEATURES)
 
-        # =====================================================
-        # 2. VALIDATE MODEL BUNDLE
-        # =====================================================
-
-        if bundle.get("bundle_version") != 2:
-            raise ValueError(
-                "Incompatible model version. "
-                "Expected bundle_version=2. Retrain the model."
-            )
-
-        if bundle.get("symbol") != symbol:
-            raise ValueError(
-                f"Model symbol mismatch: {bundle.get('symbol')}"
-            )
-
-        model = bundle.get("model")
-        calibrator = bundle.get("calibrator")
-
-        if model is None:
-            raise ValueError("Model estimator is missing.")
-
-        if calibrator is None:
-            raise ValueError("Probability calibrator is missing.")
-
-        if not hasattr(model, "predict_proba"):
-            raise ValueError(
-                "The selected model does not support predict_proba()."
-            )
-
-        # =====================================================
-        # 3. VALIDATE INPUT DATA
-        # =====================================================
-
+        # -----------------------------------------------------
+        # 2. Validate input candles
+        # -----------------------------------------------------
         if completed_3m is None or completed_3m.empty:
             raise ValueError("No completed M3 candles available.")
 
-        required_columns = [
-            "Open",
-            "High",
-            "Low",
-            "Close"
-        ]
-
-        missing_columns = [
-            col for col in required_columns
-            if col not in completed_3m.columns
-        ]
-
+        required_columns = ["Open", "High", "Low", "Close"]
+        missing_columns = [c for c in required_columns if c not in completed_3m.columns]
         if missing_columns:
-            raise ValueError(
-                f"Missing M3 candle columns: {missing_columns}"
-            )
+            raise ValueError(f"Missing M3 candle columns: {missing_columns}")
 
-        if len(completed_3m) < 60:
-            raise ValueError(
-                "Not enough completed M3 candles for indicator calculations."
-            )
-
-        # =====================================================
-        # 4. NORMALISE TIMESTAMPS TO UTC
-        # =====================================================
-
-        def to_utc(value, field_name):
-
-            if value is None or pd.isna(value):
-                raise ValueError(
-                    f"{field_name} is missing."
-                )
-
-            timestamp = pd.Timestamp(value)
-
-            if timestamp.tzinfo is None:
-                timestamp = timestamp.tz_localize("UTC")
-            else:
-                timestamp = timestamp.tz_convert("UTC")
-
-            return timestamp
-
-        crossing_time = to_utc(
-            setup["time"],
-            "Crossing time"
-        )
-
-        fvg_time = to_utc(
-            fvg["time"],
-            "FVG time"
-        )
-
-        alert_time = to_utc(
-            alert_close_time,
-            "Alert close time"
-        )
-
-        if alert_time < crossing_time:
-            raise ValueError(
-                "Alert close time is earlier than the SMA crossing."
-            )
-
-        if crossing_time < fvg_time:
-            # This can be valid for an FVG created after the crossing.
-            pass
-
-        # =====================================================
-        # 5. CALCULATE INDICATORS
-        #    Same formulas as the updated training script.
-        # =====================================================
-
-        df_calc = completed_3m.copy()
+        df_calc = completed_3m.copy().sort_index()
+        if df_calc.index.tz is None:
+            df_calc.index = df_calc.index.tz_localize("UTC")
+        else:
+            df_calc.index = df_calc.index.tz_convert("UTC")
+        df_calc = df_calc[~df_calc.index.duplicated(keep="last")]
 
         for column in required_columns:
-
-            df_calc[column] = pd.to_numeric(
-                df_calc[column],
-                errors="coerce"
-            )
-
-        df_calc = df_calc.dropna(
-            subset=required_columns
-        )
+            df_calc[column] = pd.to_numeric(df_calc[column], errors="coerce")
+        df_calc = df_calc.dropna(subset=required_columns)
 
         if len(df_calc) < 60:
+            raise ValueError("Not enough valid completed M3 candles for indicator calculations.")
+
+        # -----------------------------------------------------
+        # 3. Timestamps (all candle CLOSE times, as in training)
+        # -----------------------------------------------------
+        close_offset = pd.Timedelta(minutes=3)
+        crossing_close = _to_utc_timestamp(setup["time"], "Crossing time") + close_offset
+        fvg_close = _to_utc_timestamp(fvg["time"], "FVG time") + close_offset
+        alert_time = _to_utc_timestamp(alert_close_time, "Alert close time")
+
+        if df_calc.index[-1] + close_offset != alert_time:
             raise ValueError(
-                "Insufficient valid M3 candles after cleaning."
+                "Last completed M3 candle does not match the alert candle "
+                f"(last close={df_calc.index[-1] + close_offset}, alert={alert_time})."
             )
-
-        m3_period = globals().get(
-            "M3_SMA_PERIOD", 20
-        )
-
-        m5_period = globals().get(
-            "M5_SMA_PERIOD", 50
-        )
-
-        # M3 SMA20
-        df_calc["SMA20"] = (
-            df_calc["Close"]
-            .rolling(
-                m3_period,
-                min_periods=m3_period
-            )
-            .mean()
-        )
-
-        # M3 SMA50
-        df_calc["SMA50"] = (
-            df_calc["Close"]
-            .rolling(
-                m5_period,
-                min_periods=m5_period
-            )
-            .mean()
-        )
+        if alert_time < crossing_close:
+            raise ValueError("Alert close time is earlier than the SMA crossing.")
 
         # -----------------------------------------------------
-        # ATR14
+        # 4. Indicators (same formulas as training)
         # -----------------------------------------------------
+        df_calc["SMA20"] = df_calc["Close"].rolling(M3_SMA_PERIOD, min_periods=M3_SMA_PERIOD).mean()
+        df_calc["SMA50"] = df_calc["Close"].rolling(M5_SMA_PERIOD, min_periods=M5_SMA_PERIOD).mean()
 
         previous_close = df_calc["Close"].shift(1)
-
         true_range = pd.concat(
-            [
-                df_calc["High"] - df_calc["Low"],
-
-                (
-                    df_calc["High"] - previous_close
-                ).abs(),
-
-                (
-                    df_calc["Low"] - previous_close
-                ).abs()
-            ],
+            [df_calc["High"] - df_calc["Low"],
+             (df_calc["High"] - previous_close).abs(),
+             (df_calc["Low"] - previous_close).abs()],
             axis=1
         ).max(axis=1)
-
-        df_calc["ATR14"] = (
-            true_range
-            .rolling(14, min_periods=14)
-            .mean()
-        )
-
-        df_calc["ATR14"] = (
-            df_calc["ATR14"].replace(0, np.nan)
-        )
-
-        # -----------------------------------------------------
-        # RSI14
-        # -----------------------------------------------------
+        df_calc["ATR14"] = true_range.rolling(14, min_periods=14).mean().replace(0, np.nan)
 
         delta = df_calc["Close"].diff()
-
-        gain = (
-            delta.clip(lower=0)
-            .rolling(14, min_periods=14)
-            .mean()
-        )
-
-        loss = (
-            (-delta.clip(upper=0))
-            .rolling(14, min_periods=14)
-            .mean()
-        )
-
+        gain = delta.clip(lower=0).rolling(14, min_periods=14).mean()
+        loss = (-delta.clip(upper=0)).rolling(14, min_periods=14).mean()
         rs = gain / loss.replace(0, np.nan)
-
-        df_calc["RSI14"] = (
-            100.0 - (100.0 / (1.0 + rs))
-        )
-
-        df_calc["RSI14"] = (
-            df_calc["RSI14"].fillna(50.0)
-        )
-
-        # =====================================================
-        # 6. GET CURRENT CANDLE VALUES
-        # =====================================================
+        df_calc["RSI14"] = (100.0 - 100.0 / (1.0 + rs)).fillna(50.0)
 
         current = df_calc.iloc[-1]
-
         c_open = float(current["Open"])
         c_high = float(current["High"])
         c_low = float(current["Low"])
         c_close = float(current["Close"])
-
         sma_3m_20 = float(current["SMA20"])
         sma_3m_50 = float(current["SMA50"])
-
         cur_atr = float(current["ATR14"])
         cur_rsi = float(current["RSI14"])
+        sma20_prev3 = float(df_calc["SMA20"].iloc[-4])
 
         if not np.isfinite(sma_3m_20):
             raise ValueError("M3 SMA20 unavailable.")
-
         if not np.isfinite(sma_3m_50):
             raise ValueError("M3 SMA50 unavailable.")
-
+        if not np.isfinite(sma20_prev3):
+            raise ValueError("Previous M3 SMA20 unavailable.")
         if not np.isfinite(cur_atr) or cur_atr <= 0:
             raise ValueError("Invalid M3 ATR14.")
-
         if not np.isfinite(cur_rsi):
             raise ValueError("Invalid RSI14.")
 
-        # =====================================================
-        # 7. GET M5 SMA50
-        # =====================================================
+        # -----------------------------------------------------
+        # 5. Trend + M5 SMA50 as of the alert close
+        # -----------------------------------------------------
+        trend = str(setup["trend"]).strip().lower()
+        if trend not in ("bullish", "bearish"):
+            raise ValueError("Trend must be bullish or bearish.")
 
         sma_5m_50 = setup.get("m5_sma50")
-
-        if sma_5m_50 is None or pd.isna(sma_5m_50):
-
-            if "get_m5_trend_and_sma" in globals():
-
-                _, sma_5m_50 = get_m5_trend_and_sma(
-                    symbol
-                )
-
-        if sma_5m_50 is None or pd.isna(sma_5m_50):
-
-            raise ValueError(
-                "M5 SMA50 unavailable. "
-                "Do not substitute M3 SMA50 for M5 SMA50."
-            )
+        m5_marker = setup.get("m5_alert_time")
+        fresh_for_alert = (
+            m5_marker is not None
+            and sma_5m_50 is not None
+            and not pd.isna(sma_5m_50)
+            and _to_utc_timestamp(m5_marker, "M5 alert marker") == alert_time
+        )
+        if not fresh_for_alert:
+            m5_trend, sma_5m_50 = get_m5_trend_and_sma(symbol, force_refresh=True, as_of=alert_time)
+            if sma_5m_50 is None or pd.isna(sma_5m_50):
+                raise ValueError("M5 SMA50 unavailable. Do not substitute M3 SMA50 for M5 SMA50.")
+            if m5_trend != trend:
+                raise ValueError(f"M5 trend changed to {m5_trend}; setup trend was {trend}.")
 
         sma_5m_50 = float(sma_5m_50)
-
         if not np.isfinite(sma_5m_50):
             raise ValueError("Invalid M5 SMA50.")
 
-        # =====================================================
-        # 8. TREND INFORMATION
-        # =====================================================
+        trend_bullish = 1 if trend == "bullish" else 0
+        sign = 1.0 if trend_bullish == 1 else -1.0
 
-        trend = str(
-            setup["trend"]
-        ).strip().lower()
-
-        if trend not in ("bullish", "bearish"):
-            raise ValueError(
-                "Trend must be bullish or bearish."
-            )
-
-        trend_bullish = (
-            1 if trend == "bullish" else 0
-        )
-
-        sign = (
-            1.0 if trend_bullish == 1 else -1.0
-        )
-
-        # =====================================================
-        # 9. TIMING FEATURES
-        # =====================================================
-
-        fvg_to_cross_mins = (
-            crossing_time - fvg_time
-        ).total_seconds() / 60.0
-
-        wait_after_cross_mins = (
-            alert_time - crossing_time
-        ).total_seconds() / 60.0
-
-        total_setup_mins = (
-            alert_time - fvg_time
-        ).total_seconds() / 60.0
-
-        # =====================================================
-        # 10. FVG INFORMATION
-        # =====================================================
-
-        fvg_type = str(
-            fvg["type"]
-        ).strip()
-
-        if fvg_type not in (
-            "Bearish FVG",
-            "Bullish FVG"
-        ):
-            raise ValueError(
-                f"Unknown FVG type: {fvg_type}"
-            )
+        # -----------------------------------------------------
+        # 6. FVG information
+        # -----------------------------------------------------
+        fvg_type = str(fvg["type"]).strip()
+        if fvg_type not in ("Bearish FVG", "Bullish FVG"):
+            raise ValueError(f"Unknown FVG type: {fvg_type}")
 
         fvg_top = float(fvg["top"])
         fvg_bottom = float(fvg["bottom"])
-
-        gap_size = abs(
-            fvg_top - fvg_bottom
-        )
-
+        gap_size = abs(fvg_top - fvg_bottom)
         if gap_size <= 0:
             raise ValueError("Invalid FVG gap size.")
 
-        # =====================================================
-        # 11. PRICE ACTION / ATR FEATURES
-        # =====================================================
-
         if fvg_type == "Bearish FVG":
-
-            dist_to_fvg = (
-                fvg_bottom - c_close
-            )
-
-            rejection_wick = (
-                c_high - max(c_open, c_close)
-            )
-
-            rsi_exhaustion = (
-                100.0 - cur_rsi
-            )
-
+            dist_to_fvg = fvg_bottom - c_close
+            rejection_wick = c_high - max(c_open, c_close)
+            rsi_exhaustion = 100.0 - cur_rsi
         else:
-
-            dist_to_fvg = (
-                c_close - fvg_top
-            )
-
-            rejection_wick = (
-                min(c_open, c_close) - c_low
-            )
-
+            dist_to_fvg = c_close - fvg_top
+            rejection_wick = min(c_open, c_close) - c_low
             rsi_exhaustion = cur_rsi
 
-        dist_in_atr = (
-            dist_to_fvg / cur_atr
-        )
-
-        gap_in_atr = (
-            gap_size / cur_atr
-        )
-
-        wick_in_atr = (
-            rejection_wick / cur_atr
-        )
-
-        # Same three-candle SMA slope calculation as training.
-        sma20_prev3 = float(
-            df_calc["SMA20"].iloc[-4]
-        )
-
-        if not np.isfinite(sma20_prev3):
-            raise ValueError(
-                "Previous M3 SMA20 unavailable."
-            )
-
-        sma20_slope_atr = (
-            sma_3m_20 - sma20_prev3
-        ) / cur_atr
-
-        # =====================================================
-        # 12. SMA SPREAD FEATURES
-        # =====================================================
+        # -----------------------------------------------------
+        # 7. Features
+        # -----------------------------------------------------
+        wait_after_cross_mins = (alert_time - crossing_close).total_seconds() / 60.0
+        fvg_to_cross_mins = (crossing_close - fvg_close).total_seconds() / 60.0
 
         price_ref = abs(sma_3m_20)
-
         if price_ref <= 0:
             raise ValueError("Invalid SMA20 price reference.")
+        eps = price_ref * 1e-6
 
-        sma_3m_20_50_pct = (
-            (sma_3m_20 - sma_3m_50)
-            * sign / price_ref * 10000.0
-        )
-
-        sma_3m20_5m50_pct = (
-            (sma_3m_20 - sma_5m_50)
-            * sign / price_ref * 10000.0
-        )
-
-        sma_3m50_5m50_pct = (
-            (sma_3m_50 - sma_5m_50)
-            * sign / price_ref * 10000.0
-        )
-
-        # =====================================================
-        # 13. GAP-TO-SPREAD FEATURES
-        # =====================================================
-
-        gap_to_3m_spread_ratio = (
-            gap_size /
-            (
-                abs(sma_3m_20 - sma_3m_50)
-                + 1e-8
-            )
-        )
-
-        gap_to_5m_spread_ratio = (
-            gap_size /
-            (
-                abs(sma_3m_20 - sma_5m_50)
-                + 1e-8
-            )
-        )
-
-        # =====================================================
-        # 14. TIME-OF-DAY FEATURES
-        # =====================================================
-
-        alert_utc = alert_time
-
-        hour_float = (
-            alert_utc.hour
-            + alert_utc.minute / 60.0
-            + alert_utc.second / 3600.0
-        )
-
-        hour_sin = float(
-            np.sin(
-                2.0 * np.pi * hour_float / 24.0
-            )
-        )
-
-        hour_cos = float(
-            np.cos(
-                2.0 * np.pi * hour_float / 24.0
-            )
-        )
-
-        # =====================================================
-        # 15. BUILD THE EXACT 16 MODEL FEATURES
-        # =====================================================
+        hour_float = alert_time.hour + alert_time.minute / 60.0 + alert_time.second / 3600.0
 
         row_dict = {
-
-            "Wait_After_Cross_Mins":
-                wait_after_cross_mins,
-
-            "FVG_to_Cross_Mins":
-                fvg_to_cross_mins,
-
-            "Total_Setup_Mins":
-                total_setup_mins,
-
-            "Dist_in_ATR":
-                dist_in_atr,
-
-            "Gap_in_ATR":
-                gap_in_atr,
-
-            "Wick_in_ATR":
-                wick_in_atr,
-
-            "SMA20_Slope_ATR":
-                sma20_slope_atr,
-
-            "RSI_Exhaustion":
-                rsi_exhaustion,
-
-            "SMA_3m_20_50_Pct":
-                sma_3m_20_50_pct,
-
-            "SMA_3m20_5m50_Pct":
-                sma_3m20_5m50_pct,
-
-            "SMA_3m50_5m50_Pct":
-                sma_3m50_5m50_pct,
-
-            "Gap_to_3mSpread_Ratio":
-                gap_to_3m_spread_ratio,
-
-            "Gap_to_5mSpread_Ratio":
-                gap_to_5m_spread_ratio,
-
-            "Hour_Sin":
-                hour_sin,
-
-            "Hour_Cos":
-                hour_cos,
-
-            "Trend_Bullish":
-                trend_bullish
+            "Wait_After_Cross_Mins": wait_after_cross_mins,
+            "FVG_to_Cross_Mins": fvg_to_cross_mins,
+            "Dist_in_ATR": dist_to_fvg / cur_atr,
+            "Gap_in_ATR": gap_size / cur_atr,
+            "Wick_in_ATR": rejection_wick / cur_atr,
+            "SMA20_Slope_ATR": (sma_3m_20 - sma20_prev3) / cur_atr,
+            "RSI_Exhaustion": rsi_exhaustion,
+            "SMA_3m_20_50_Pct": (sma_3m_20 - sma_3m_50) * sign / price_ref * 1e4,
+            "SMA_3m20_5m50_Pct": (sma_3m_20 - sma_5m_50) * sign / price_ref * 1e4,
+            "SMA_3m50_5m50_Pct": (sma_3m_50 - sma_5m_50) * sign / price_ref * 1e4,
+            "Gap_to_3mSpread_Ratio": gap_size / (abs(sma_3m_20 - sma_3m_50) + eps),
+            "Gap_to_5mSpread_Ratio": gap_size / (abs(sma_3m_20 - sma_5m_50) + eps),
+            "Hour_Sin": float(np.sin(2.0 * np.pi * hour_float / 24.0)),
+            "Hour_Cos": float(np.cos(2.0 * np.pi * hour_float / 24.0)),
+            "Trend_Bullish": trend_bullish,
         }
 
-        # =====================================================
-        # 16. VALIDATE FEATURE SCHEMA
-        # =====================================================
-
-        expected_features = [
-            "Wait_After_Cross_Mins",
-            "FVG_to_Cross_Mins",
-            "Total_Setup_Mins",
-            "Dist_in_ATR",
-            "Gap_in_ATR",
-            "Wick_in_ATR",
-            "SMA20_Slope_ATR",
-            "RSI_Exhaustion",
-            "SMA_3m_20_50_Pct",
-            "SMA_3m20_5m50_Pct",
-            "SMA_3m50_5m50_Pct",
-            "Gap_to_3mSpread_Ratio",
-            "Gap_to_5mSpread_Ratio",
-            "Hour_Sin",
-            "Hour_Cos",
-            "Trend_Bullish"
-        ]
-
-        feature_cols = bundle.get("features")
-
-        if feature_cols != expected_features:
-            raise ValueError(
-                "Model feature names/order do not match "
-                "the updated training script."
-            )
-
         X_live = pd.DataFrame(
-            [[row_dict[col] for col in feature_cols]],
-            columns=feature_cols
-        )
+            [[float(row_dict[col]) for col in features]],
+            columns=features
+        ).replace([np.inf, -np.inf], np.nan)
 
-        X_live = X_live.replace(
-            [np.inf, -np.inf],
-            np.nan
-        )
+        if not np.isfinite(X_live.to_numpy(dtype=float)).all():
+            raise ValueError("Live ML features contain missing or infinite values.")
 
-        if not np.isfinite(
-            X_live.to_numpy(dtype=float)
-        ).all():
+        # -----------------------------------------------------
+        # 8. Clip with training bounds, predict, calibrate
+        # -----------------------------------------------------
+        lo = pd.Series(bundle["clip_lower"]).reindex(features).astype(float)
+        hi = pd.Series(bundle["clip_upper"]).reindex(features).astype(float)
+        if lo.isna().any() or hi.isna().any():
+            raise ValueError("Clip bounds are incomplete for the model features.")
 
-            raise ValueError(
-                "Live ML features contain missing or infinite values."
-            )
+        X_clipped = X_live.clip(lo, hi, axis=1)
+        raw_score = float(model.predict_proba(X_clipped)[0, 1])
+        calibrated_probability = float(_calibrate(calibrator, [raw_score])[0])
 
-        # =====================================================
-        # 17. RAW MODEL PREDICTION
-        # =====================================================
-
-        raw_score = float(
-            model.predict_proba(X_live)[0, 1]
-        )
-
-        # =====================================================
-        # 18. CALIBRATED PROBABILITY
-        # =====================================================
-
-        calibrated_probability = float(
-            calibrator.predict(
-                np.asarray([raw_score])
-            )[0]
-        )
-
-        calibrated_probability = float(
-            np.clip(
-                calibrated_probability,
-                0.0,
-                1.0
-            )
-        )
-
-        # =====================================================
-        # 19. CALIBRATION-DERIVED CONFIDENCE TIERS
-        # =====================================================
-
-        cutoffs = bundle.get("cutoffs", {})
-
-        p30 = cutoffs.get("p30_cutoff")
-        p50 = cutoffs.get("p50_cutoff")
-        p70 = cutoffs.get("p70_cutoff")
-        p85 = cutoffs.get("p85_cutoff")
-
-        if any(
-            value is None
-            for value in (p30, p50, p70, p85)
-        ):
-
-            raise ValueError(
-                "Model bundle is missing confidence cutoffs."
-            )
-
-        if calibrated_probability >= p85:
-
-            tier = (
-                "🚀 ULTRA CONVICTION (Top 15%)"
-            )
-
-        elif calibrated_probability >= p70:
-
-            tier = (
-                "🔥 HIGH CONVICTION (Top 30%)"
-            )
-
-        elif calibrated_probability >= p50:
-
-            tier = (
-                "✅ STRONG SETUP (Top 50%)"
-            )
-
-        elif calibrated_probability >= p30:
-
-            tier = (
-                "🟡 MODERATE SETUP (Top 70%)"
-            )
-
-        else:
-
-            tier = (
-                "⚠️ LOWER REVISIT PROBABILITY"
-            )
-
-        # =====================================================
-        # 20. FEATURE SUMMARY FOR DASHBOARD
-        # =====================================================
+        tier = _tier_for(calibrated_probability, bundle["cutoffs"])
 
         feature_summary = {
-
             **row_dict,
-
             "FVG GAP": gap_size,
-
             "3min 20 SMA": sma_3m_20,
-
             "3min 50 SMA": sma_3m_50,
-
             "5min 50 SMA": sma_5m_50,
-
             "Trend": trend.title(),
-
             "FVG Type": fvg_type,
-
             "Raw Model Probability": raw_score,
-
-            "Calibrated Revisit Probability":
-                calibrated_probability,
-
-            "Prediction Horizon Minutes":
-                bundle.get(
-                    "revisit_horizon_minutes",
-                    60
-                ),
-
-            "Selected Model":
-                bundle.get(
-                    "selected_model_name",
-                    "Unknown"
-                ),
-
-            "Confidence Tier": tier,
-
+            "FVG Revisit Probability": calibrated_probability,
+            "Prediction Horizon Minutes": bundle.get("revisit_horizon_minutes", REVISIT_HORIZON_MINUTES),
+            "Selected Model": bundle.get("model_name", "xgboost"),
+            "Signal Tier": tier,
             "ML Status": "SUCCESS"
         }
 
-        # =====================================================
-        # 21. RETURN RESULTS
-        # =====================================================
-
-        return (
-            calibrated_probability,
-            raw_score,
-            tier,
-            feature_summary
-        )
+        return (calibrated_probability, raw_score, tier, feature_summary)
 
     except Exception as e:
-
         return model_unavailable(e)
+
 
 # ==============================
 # ECONOMIC CALENDAR
@@ -1174,6 +879,7 @@ def get_weekly_news():
         except Exception as e:
             log_msg(f"Calendar fetch error: {e}")
     return news_cache["data"]
+
 
 def get_todays_pair_news(symbol, buffer_minutes=5):
     events = get_weekly_news()
@@ -1230,7 +936,7 @@ def get_todays_pair_news(symbol, buffer_minutes=5):
 # EXISTING SCANNER LOGIC WITH HEALTH CHECKS
 # ==============================
 def send_telegram(message):
-    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+    if _is_placeholder(TELEGRAM_TOKEN) or _is_placeholder(TELEGRAM_CHAT_ID):
         app_state["telegram_health"] = "Missing Credentials"
         log_msg("Telegram credentials are missing.")
         return False
@@ -1249,13 +955,14 @@ def send_telegram(message):
         log_msg(f"Telegram error: {e}")
         return False
 
+
 def get_oanda_candles(granularity="M3", count=60, symbol=None):
     """Fetch candles for an explicit pair; independent of dashboard selection."""
     symbol = symbol or app_state["symbol"]
     if symbol not in AVAILABLE_PAIRS:
         log_msg(f"Rejected unsupported OANDA instrument: {symbol}")
         return pd.DataFrame()
-    if not OANDA_TOKEN:
+    if _is_placeholder(OANDA_TOKEN):
         pair_status[symbol]["oanda_health"] = "Missing Credentials"
         app_state["oanda_health"] = "Missing Credentials"
         log_msg("OANDA token is missing. Set OANDA_TOKEN.")
@@ -1304,24 +1011,65 @@ def get_oanda_candles(granularity="M3", count=60, symbol=None):
         log_msg(f"OANDA parsing error | {symbol} {granularity} | {type(exc).__name__}: {exc}")
     return pd.DataFrame()
 
-def get_m5_trend_and_sma(symbol, force_refresh=False):
-    """Cache M5 trend separately for each pair."""
+
+def get_m5_trend_and_sma(symbol, force_refresh=False, as_of=None):
+    """
+    M5 trend / SMA50 per pair.
+
+    as_of (UTC timestamp): only M5 candles already CLOSED at or before as_of are used,
+    mirroring the training script's backward merge_asof on candle close times.
+    With as_of the cache is bypassed; (None, None) is returned when data is
+    missing/stale so callers can retry instead of acting on unaligned data.
+    """
     cached = m5_cache[symbol]
     now = time.monotonic()
-    if not force_refresh and now - cached["timestamp"] < M5_CACHE_SECONDS:
+    as_of_ts = _to_utc_timestamp(as_of, "as_of") if as_of is not None else None
+
+    if as_of_ts is None and not force_refresh and now - cached["timestamp"] < M5_CACHE_SECONDS:
         return cached["trend"], cached["sma50"]
+
     df = get_oanda_candles("M5", count=100, symbol=symbol)
     if df.empty:
+        if as_of_ts is not None:
+            return None, None
         return cached["trend"], cached["sma50"]
-    df = df[df["Complete"]].copy()
+
+    df = df[df["Complete"]].copy().sort_index()
+    if as_of_ts is not None:
+        m5_close_times = df.index + pd.Timedelta(minutes=5)
+        df = df.loc[m5_close_times <= as_of_ts]
+        if df.empty:
+            return None, None
+        if as_of_ts - (df.index[-1] + pd.Timedelta(minutes=5)) > pd.Timedelta(minutes=15):
+            return None, None
+
     if len(df) < M5_SMA_PERIOD:
         return None, None
+
     sma50 = float(df["Close"].rolling(M5_SMA_PERIOD).mean().iloc[-1])
     close = float(df["Close"].iloc[-1])
     trend = "bullish" if close > sma50 else "bearish" if close < sma50 else None
     cached.update({"timestamp": now, "trend": trend, "sma50": sma50})
     pair_status[symbol]["m5_trend"] = trend.upper() if trend else "Neutral"
     return trend, sma50
+
+
+def recheck_m5_trend(symbol, setup, alert_close_time):
+    """
+    Fresh M5 trend re-check immediately before an alert is claimed/sent.
+    Returns "ok" (setup updated with the alert-time M5 SMA50), "cancel" (trend changed
+    or neutral) or "retry" (M5 data unavailable; keep setup pending).
+    """
+    trend, sma50 = get_m5_trend_and_sma(symbol, force_refresh=True, as_of=alert_close_time)
+    if sma50 is None or not np.isfinite(sma50):
+        return "retry"
+    if trend != setup["trend"]:
+        log_msg(f"[{symbol}] M5 trend re-check failed: setup={setup['trend']} now={trend}; alert cancelled.")
+        return "cancel"
+    setup["m5_sma50"] = float(sma50)
+    setup["m5_alert_time"] = alert_close_time
+    return "ok"
+
 
 def detect_sma20_cross(df):
     df = df[df["Complete"]].copy()
@@ -1334,6 +1082,7 @@ def detect_sma20_cross(df):
     if previous["Close"] >= previous["SMA20"] and current["Close"] < current["SMA20"]:
         return "below"
     return None
+
 
 def find_matching_fvg(df, direction, crossing_time, lookback=10, lookahead=10):
     """
@@ -1371,9 +1120,11 @@ def find_matching_fvg(df, direction, crossing_time, lookback=10, lookahead=10):
             return candidate
     return None
 
+
 def is_trading_time():
     uk_time = datetime.now(ZoneInfo("Europe/London"))
-    return 7 <= uk_time.hour < 20
+    return UK_SESSION_START_HOUR <= uk_time.hour < UK_SESSION_END_HOUR
+
 
 def process_pair(symbol):
     """Run one independent scan cycle for EUR_JPY or GBP_JPY."""
@@ -1400,7 +1151,8 @@ def process_pair(symbol):
     crossing = detect_sma20_cross(completed)
     if crossing is not None and latest_time != last_processed_crossing[symbol]:
         last_processed_crossing[symbol] = latest_time
-        trend, m5_sma50 = get_m5_trend_and_sma(symbol, force_refresh=True)
+        # M5 state as of the crossing candle close (closed M5 candles only).
+        trend, m5_sma50 = get_m5_trend_and_sma(symbol, force_refresh=True, as_of=latest_close)
 
         # Counter-trend pullback: bullish M5 + M3 cross below = LONG with bearish FVG.
         # Bearish M5 + M3 cross above = SHORT with bullish FVG.
@@ -1448,6 +1200,18 @@ def process_pair(symbol):
             continue
 
         setup_id = make_setup_id(symbol, setup, fvg)
+        alert_close_time = latest_time + pd.Timedelta(minutes=3)
+
+        # Live M5 trend re-check BEFORE claiming/sending: trend must still hold at alert time,
+        # and the alert-time M5 SMA50 feeds the model exactly like the training asof join.
+        recheck = recheck_m5_trend(symbol, setup, alert_close_time)
+        if recheck == "cancel":
+            pending_crossings[symbol].pop(key, None)
+            continue
+        if recheck == "retry":
+            log_msg(f"[{symbol}] M5 data unavailable for trend re-check; setup stays pending.")
+            continue
+
         with alert_lock:
             if setup_id in sending_setups:
                 pending_crossings[symbol].pop(key, None)
@@ -1470,28 +1234,20 @@ def process_pair(symbol):
 
         try:
             # Only completed M3 candles are passed into signal evaluation.
-            alert_close_time = latest_time + pd.Timedelta(minutes=3)
             probability, raw_score, tier, features = evaluate_pair_ml_setup(
                 symbol, setup, fvg, completed, alert_close_time
             )
-            wait_mins = features["Wait_After_Cross_Mins"]
-            gap_size = features["FVG GAP"]
-            regime = "Post-Cross FVG" if fvg["time"] > crossing_time else "Pre/At-Cross FVG"
-            fvg_uk = fvg["time"].tz_convert("Europe/London")
-            now_uk = pd.Timestamp.now(tz="Europe/London")
-            delay_seconds = max(0.0, (now_uk - fvg_uk).total_seconds())
+            features.setdefault("Trend", str(setup["trend"]).title())
+            features.setdefault("FVG Type", fvg["type"])
+            features.setdefault("FVG GAP", abs(fvg["top"] - fvg["bottom"]))
 
+            prob_text = f"{probability:.1%}" if pd.notna(probability) else "N/A (model unavailable)"
             message = (
                 f"{symbol} - {setup['alert_label']}\n"
-                f"• ML 60m Revisit Est: {probability:.1%}\n"
-                f"• Signal Tier: {tier}\\n"
-                # f"• Setup Regime: {regime}\\n"
-                # f"• Wait After Cross: {wait_mins:.0f} mins\\n"
+                f"• ML 60m Revisit Est: {prob_text}\n"
+                f"• Signal Tier: {tier}\n"
                 f"• Trend (M5 SMA50): {setup['trend'].upper()}\n"
-                # f"• M3 crossing: {setup['crossing'].upper()} SMA20\n"
-                f"• FVG: {fvg['type']} ({fvg['bottom']:.3f} - {fvg['top']:.3f})\n"
-                # f"• FVG Gap: {gap_size:.3f}\n"
-                # f"• Time since FVG candle: {delay_seconds:.0f}s"
+                f"• FVG: {fvg['type']} ({fvg['bottom']:.3f} - {fvg['top']:.3f})"
             )
 
             if send_telegram(message):
@@ -1500,19 +1256,22 @@ def process_pair(symbol):
                 pair_status[symbol]["last_alert"] = datetime.now(
                     ZoneInfo("Europe/London")).strftime("%Y-%m-%d %H:%M:%S UK")
                 with tracked_lock:
-                    tracked_alerts.append({
-                        "symbol": symbol,
-                        "alert_label": setup["alert_label"],
-                        "fvg_type": fvg["type"],
-                        "fvg_bottom": fvg["bottom"],
-                        "fvg_top": fvg["top"],
-                        "alert_close_time": alert_close_time,
-                        "expires_at": alert_close_time + pd.Timedelta(minutes=60),
-                        "ml_prob": probability,
-                        "confidence_tier": tier,
-                        "features": features
-                    })
-                log_msg(f"[{symbol}] Telegram alert sent once | {fvg['type']} | score={raw_score:.3f}")
+                    if not any(a.get("setup_id") == setup_id for a in tracked_alerts):
+                        tracked_alerts.append({
+                            "setup_id": setup_id,
+                            "symbol": symbol,
+                            "alert_label": setup["alert_label"],
+                            "fvg_type": fvg["type"],
+                            "fvg_bottom": fvg["bottom"],
+                            "fvg_top": fvg["top"],
+                            "alert_close_time": alert_close_time,
+                            "expires_at": alert_close_time + pd.Timedelta(minutes=REVISIT_HORIZON_MINUTES),
+                            "ml_prob": probability,
+                            "confidence_tier": tier,
+                            "features": features
+                        })
+                score_text = f"{raw_score:.3f}" if pd.notna(raw_score) else "n/a"
+                log_msg(f"[{symbol}] Telegram alert sent once | {fvg['type']} | score={score_text}")
             else:
                 update_setup_status(setup_id, "failed")
                 log_msg(f"[{symbol}] Telegram send failed; setup remains pending for retry.")
@@ -1525,6 +1284,10 @@ def process_pair(symbol):
 
 def run_fvg_scanner():
     initialise_alert_db()
+    try:
+        ensure_revisit_log_schema()
+    except Exception as exc:
+        log_msg(f"Revisit log normalisation error: {type(exc).__name__}: {exc}")
     load_ml_models()
     log_msg("Scanner started: EUR_JPY and GBP_JPY are both enabled.")
     last_db_cleanup = 0.0
@@ -3276,6 +3039,7 @@ HTML_TEMPLATE = """
 def index():
     return render_template_string(HTML_TEMPLATE, pairs=AVAILABLE_PAIRS, current_symbol=app_state["symbol"])
 
+
 @app.route('/api/data')
 def api_data():
     selected = app_state["symbol"]
@@ -3291,6 +3055,7 @@ def api_data():
         "logs": list(system_logs),
         "revisit_report": get_revisit_report()
     })
+
 
 @app.route('/api/revisit-log/download')
 def download_revisit_log():
@@ -3315,6 +3080,7 @@ def api_settings():
         return jsonify({"status": "success", "symbol": new_symbol})
     return jsonify({"status": "error",
                     "message": "Invalid symbol. Only EUR_JPY and GBP_JPY are enabled."}), 400
+
 
 if __name__ == '__main__':
     scanner_thread = threading.Thread(target=run_fvg_scanner, name="fvg-scanner", daemon=True)
