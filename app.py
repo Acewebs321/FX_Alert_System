@@ -441,8 +441,13 @@ def check_tracked_alerts():
 
     for alert in alerts_snapshot:
         window_start = alert["alert_close_time"]
-        window_end = min(alert["expires_at"], now_utc)
-        completed_1m = get_oanda_candles_range("M1", window_start, window_end + pd.Timedelta(minutes=1),
+        # Skip until at least one M1 candle has had time to close after the alert
+        if now_utc < window_start + pd.Timedelta(minutes=1):
+            continue
+
+        safe_now = now_utc - pd.Timedelta(seconds=5)
+        window_end = min(alert["expires_at"] + pd.Timedelta(minutes=1), safe_now)
+        completed_1m = get_oanda_candles_range("M1", window_start, window_end,
                                                symbol=alert["symbol"])
         if completed_1m.empty:
             # Never finalise as a miss without data; allow retry next cycle.
@@ -1089,10 +1094,10 @@ def send_telegram(message):
             app_state["telegram_health"] = "API Rejected"
             log_msg(f"Telegram rejected message: {response.json()}")
             return False
-        app_state["telegram_health"] = "Healthy 🟢"
+        app_state["telegram_health"] = "Healthy "
         return True
     except requests.RequestException as e:
-        app_state["telegram_health"] = "Error 🔴"
+        app_state["telegram_health"] = "Error "
         log_msg(f"Telegram error: {e}")
         return False
 
@@ -1133,25 +1138,25 @@ def _oanda_request(symbol, params, granularity):
         if not candles:
             log_msg(f"[{symbol}] OANDA returned no usable {granularity} candles.")
             return pd.DataFrame()
-        pair_status[symbol]["oanda_health"] = "Healthy 🟢"
+        pair_status[symbol]["oanda_health"] = "Healthy"
         return pd.DataFrame(candles).set_index("Time").sort_index()
     except requests.HTTPError as exc:
         response = exc.response
         status = response.status_code if response is not None else "unknown"
         body = response.text[:1000] if response is not None else "No response body"
-        pair_status[symbol]["oanda_health"] = f"HTTP Error {status} 🔴"
+        pair_status[symbol]["oanda_health"] = f"HTTP Error {status} "
         log_msg(f"OANDA HTTP error | {symbol} {granularity} | status={status} | body={body}")
     except requests.Timeout as exc:
-        pair_status[symbol]["oanda_health"] = "Timeout 🔴"
+        pair_status[symbol]["oanda_health"] = "Timeout "
         log_msg(f"OANDA timeout | {symbol} {granularity} | {exc}")
     except requests.ConnectionError as exc:
-        pair_status[symbol]["oanda_health"] = "Connection Error 🔴"
+        pair_status[symbol]["oanda_health"] = "Connection Error "
         log_msg(f"OANDA connection error | {symbol} {granularity} | {exc}")
     except requests.RequestException as exc:
-        pair_status[symbol]["oanda_health"] = "Request Error 🔴"
+        pair_status[symbol]["oanda_health"] = "Request Error "
         log_msg(f"OANDA request error | {symbol} {granularity} | {exc}")
     except (ValueError, KeyError, TypeError) as exc:
-        pair_status[symbol]["oanda_health"] = "Data Error 🔴"
+        pair_status[symbol]["oanda_health"] = "Data Error "
         log_msg(f"OANDA parsing error | {symbol} {granularity} | {type(exc).__name__}: {exc}")
     return pd.DataFrame()
 
@@ -1164,20 +1169,27 @@ def get_oanda_candles(granularity="M3", count=60, symbol=None):
 
 
 def get_oanda_candles_range(granularity, start, end, symbol):
-    """Fetch candles with explicit from/to bounds (RFC3339 UTC)."""
+    """Fetch candles with explicit from/to bounds (RFC3339 UTC), clamped to the past."""
     start = pd.Timestamp(start)
     end = pd.Timestamp(end)
     start = start.tz_localize("UTC") if start.tzinfo is None else start.tz_convert("UTC")
     end = end.tz_localize("UTC") if end.tzinfo is None else end.tz_convert("UTC")
-    if end <= start:
+
+    # Never request a future 'to' timestamp (prevents OANDA HTTP 400)
+    safe_now = pd.Timestamp.now(tz="UTC") - pd.Timedelta(seconds=5)
+    end = min(end, safe_now)
+
+    start_str = start.strftime("%Y-%m-%dT%H:%M:%SZ")
+    end_str = end.strftime("%Y-%m-%dT%H:%M:%SZ")
+    if end_str <= start_str:
         return pd.DataFrame()
+
     params = {
         "granularity": granularity, "price": "M",
-        "from": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "to": end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "from": start_str,
+        "to": end_str,
     }
     return _oanda_request(symbol, params, granularity)
-
 
 def _compute_m5_frame(df):
     """Closed M5 frame with SMA50, prior-5 SMA50 and close time column."""
