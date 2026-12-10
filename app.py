@@ -217,8 +217,8 @@ def load_ml_models(force=False):
 def update_ml_status_badge():
     for pair in AVAILABLE_PAIRS:
         pair_status[pair]["ml_status"] = (
-            f"Loaded ({pair}) 🟢" if ml_bundles.get(pair) is not None
-            else f"Model Unavailable ({pair}) 🟡"
+            f"Loaded ({pair}) " if ml_bundles.get(pair) is not None
+            else f"Model Unavailable ({pair}) "
         )
     app_state["ml_status"] = "Both pair models checked"
 
@@ -2902,7 +2902,7 @@ HTML_TEMPLATE = """
 
                 container.innerHTML = `
                     <div class="empty-news">
-                        🟢 No High/Medium news today for ${symbol}
+                        No High/Medium news today for ${symbol}
                     </div>
                 `;
 
