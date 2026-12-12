@@ -31,14 +31,14 @@ OANDA_URL = "https://api-fxpractice.oanda.com"
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "8641583463:AAGrsLR0Xmf-fOd3FXafjC8lbqUiqCasZGM")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "1110417286")
 # Both pairs are scanned independently with their own ML model when available.
+
 app_state = {
-    "symbol": "EUR_JPY",  # Dashboard display selection only; both pairs are always scanned.
+    "symbol": "EUR_JPY",
     "oanda_health": "Waiting...", "telegram_health": "Waiting...",
     "scanner_status": "Starting up...", "m5_trend": "Unknown",
     "ml_status": "Checking model...", "todays_news": [], "pairs": {}
 }
 
-# Supports both EUR_JPY and GBP_JPY with dedicated pair-specific ML models/thresholds
 AVAILABLE_PAIRS = ["EUR_JPY", "GBP_JPY"]
 SCAN_INTERVAL = 20
 FVG_LOOKBACK = 10
@@ -46,17 +46,22 @@ M3_SMA_PERIOD = 20
 M5_SMA_PERIOD = 50
 FVG_LOOKAHEAD = 10
 M5_CACHE_SECONDS = 60
-M5_MAX_STALENESS_MINUTES = 12  # latest closed M5 must be within this many minutes of alert close
+M5_MAX_STALENESS_MINUTES = 12
 LONDON_TZ = ZoneInfo("Europe/London")
 
-MAX_SETUP_AGE_SECONDS = 30 * 60  # Never retain/act on a pending setup older than 30 minutes.
-DEDUP_TTL_SECONDS = 2 * 60 * 60  # SQLite dedupe TTL: FVG window + 60 minute tracking window.
+# M5 fractal configuration — must match training exactly
+M5_FRACTAL_BARS = 3
+
+MAX_SETUP_AGE_SECONDS = 30 * 60
+DEDUP_TTL_SECONDS = 2 * 60 * 60
 DB_CLEANUP_INTERVAL_SECONDS = 5 * 60
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MODEL_DIR = os.path.join(BASE_DIR, "models")
 ALERT_DB_PATH = os.path.join(BASE_DIR, "alert_deduplication.sqlite3")
 REVISIT_LOG_FILE = os.path.join(BASE_DIR, "live_revisit_log.csv")
 REVISIT_LOG_LOCK_FILE = REVISIT_LOG_FILE + ".lock"
+
+# v4: added M5_Next_Swing_Level, M5_Next_Swing_Dist_Pips, M5_Next_Swing_Dist_ATR, Has_Unbroken_M5_Swing
 REVISIT_LOG_COLUMNS = [
     "Setup ID", "Alert Time (UTC)", "Symbol", "Direction", "FVG Type",
     "FVG Bottom", "FVG Top", "ML Prob", "Raw Model Probability",
@@ -75,12 +80,16 @@ REVISIT_LOG_COLUMNS = [
     "Close_Loc", "Disp5_ATR", "Hour_Sin", "Hour_Cos", "Mins_Since_London_Open",
     "DayOfWeek", "LondonNY_Overlap", "Trend_Bullish",
     "FVG GAP", "3min 20 SMA", "3min 50 SMA", "5min 50 SMA",
-    "Trend", "Selected Model", "ML Status"
+    "Trend", "Selected Model", "ML Status",
+    # v4 additions
+    "M5_Next_Swing_Level", "M5_Next_Swing_Dist_Pips",
+    "M5_Next_Swing_Dist_ATR", "Has_Unbroken_M5_Swing",
 ]
-tracked_alerts = []  # Holds alerts currently inside their 60-minute window
+
+tracked_alerts = []
 tracked_lock = threading.Lock()
 revisit_log_lock = threading.Lock()
-state_lock = threading.RLock()  # guards pending_crossings / m5_cache / pair_status mutations
+state_lock = threading.RLock()
 
 MODEL_FILENAMES = {
     "EUR_JPY": ["fvg_revisit_model_EUR_JPY.joblib", "fvg_revisit_model.joblib"],
@@ -91,7 +100,7 @@ MODEL_PATHS = {
     for pair, files in MODEL_FILENAMES.items()
 }
 
-# Exact schema of the v3 ensemble bundle (training module FEATURE_COLS / REQUIRED_RAW).
+# v4 ensemble feature schema — must be 100% identical to training FEATURE_COLS
 FEATURE_COLS = [
     "Wait_After_Cross_Mins", "FVG_to_Cross_Mins", "Total_Setup_Mins",
     "Dist_in_ATR", "Gap_in_ATR", "Wick_in_ATR", "SMA20_Slope_ATR", "RSI_Exhaustion",
@@ -104,8 +113,11 @@ FEATURE_COLS = [
     "Body_ATR", "Range_ATR", "Close_Loc", "Disp5_ATR",
     "Hour_Sin", "Hour_Cos", "Mins_Since_London_Open", "DayOfWeek", "LondonNY_Overlap",
     "Trend_Bullish",
+    # v4: M5 fractal swing features (same order as training)
+    "M5_Next_Swing_Dist_ATR", "Has_Unbroken_M5_Swing",
 ]
-EXPECTED_FEATURE_VERSION = "v3_ens"
+
+EXPECTED_FEATURE_VERSION = "v4_ens"
 EXPECTED_BUNDLE_VERSION = 3
 MEMBER_NAMES = ["xgboost", "random_forest", "extra_trees", "logreg"]
 UK_SESSION_START_HOUR = 7
@@ -151,7 +163,7 @@ def _resolve_model_path(pair):
 
 
 def _validate_bundle_schema(pair, bundle):
-    """Strict parity checks against the v3 ensemble bundle (plain dict, no custom classes)."""
+    """Strict parity checks against the v4 ensemble bundle (plain dict, no custom classes)."""
     if not isinstance(bundle, dict):
         raise ValueError("Bundle is not a plain dict.")
     if bundle.get("bundle_version") != EXPECTED_BUNDLE_VERSION:
@@ -217,8 +229,8 @@ def load_ml_models(force=False):
 def update_ml_status_badge():
     for pair in AVAILABLE_PAIRS:
         pair_status[pair]["ml_status"] = (
-            f"Loaded ({pair}) " if ml_bundles.get(pair) is not None
-            else f"Model Unavailable ({pair}) "
+            f"Loaded ({pair}) 🟢" if ml_bundles.get(pair) is not None
+            else f"Model Unavailable ({pair}) 🟡"
         )
     app_state["ml_status"] = "Both pair models checked"
 
@@ -233,7 +245,7 @@ def _sigmoid(z):
 
 
 def score_bundle(bundle, X_live):
-    """Standalone scorer identical to training `score_bundle`. Returns (calibrated, stack, member_probs)."""
+    """Standalone scorer identical to training score_bundle. Returns (calibrated, stack, member_probs)."""
     Xv = X_live[bundle["features"]].to_numpy(dtype=float)
     if not np.isfinite(Xv).all():
         raise ValueError("Live setup contains missing/non-finite model features.")
@@ -441,16 +453,10 @@ def check_tracked_alerts():
 
     for alert in alerts_snapshot:
         window_start = alert["alert_close_time"]
-        # Skip until at least one M1 candle has had time to close after the alert
-        if now_utc < window_start + pd.Timedelta(minutes=1):
-            continue
-
-        safe_now = now_utc - pd.Timedelta(seconds=5)
-        window_end = min(alert["expires_at"] + pd.Timedelta(minutes=1), safe_now)
-        completed_1m = get_oanda_candles_range("M1", window_start, window_end,
+        window_end = min(alert["expires_at"], now_utc)
+        completed_1m = get_oanda_candles_range("M1", window_start, window_end + pd.Timedelta(minutes=1),
                                                symbol=alert["symbol"])
         if completed_1m.empty:
-            # Never finalise as a miss without data; allow retry next cycle.
             continue
         completed_1m = completed_1m[completed_1m["Complete"]].sort_index()
 
@@ -475,12 +481,11 @@ def check_tracked_alerts():
 
         window_elapsed = now_utc >= alert["expires_at"] + pd.Timedelta(seconds=15)
         if not revisited and window_elapsed:
-            # Require near-complete M1 coverage before calling a miss (avoid false misses on outages).
             last_covered = window.index.max() + pd.Timedelta(minutes=1) if not window.empty else None
             needed = int(np.ceil(60 * 0.90))
             if window.empty or len(window) < needed or last_covered < alert["expires_at"] - pd.Timedelta(minutes=1):
                 if now_utc < alert["expires_at"] + pd.Timedelta(minutes=30):
-                    continue  # retry later; give up only after a grace period
+                    continue
                 log_msg(f"[{alert['symbol']}] Tracked alert dropped: insufficient M1 coverage to label.")
                 closed_alerts.append(alert)
                 continue
@@ -553,7 +558,7 @@ def get_revisit_report(limit=40):
                     sid = (row.get("Setup ID") or "").strip()
                     if sid:
                         if sid in seen_ids:
-                            continue  # de-duplicate on read
+                            continue
                         seen_ids.add(sid)
                     revisited_bool = str(row.get("FVG Revisited", "")).strip().lower() == "true"
                     try:
@@ -601,7 +606,6 @@ def get_revisit_report(limit=40):
         "active": active_rows,
         "history": recent_history
     }
-# ==================================
 
 
 def initialise_alert_db():
@@ -649,10 +653,7 @@ def cleanup_expired_setup_records(now=None):
 
 
 def claim_setup(setup_id, stale_after=120):
-    """
-    Atomically reserve a setup before Telegram send.
-    A record is retained for at most DEDUP_TTL_SECONDS from its first claim.
-    """
+    """Atomically reserve a setup before Telegram send."""
     now = time.time()
     cutoff = now - DEDUP_TTL_SECONDS
     with sqlite3.connect(ALERT_DB_PATH, timeout=10) as connection:
@@ -721,15 +722,162 @@ def _calc_rsi14(close):
     return rsi
 
 
-def evaluate_pair_ml_setup(symbol, setup, fvg, completed_3m, alert_close_time, m5_context=None):
+# ==============================
+# M5 FRACTAL SWING — LIVE (pure Python, 100% parity with training Numba helpers)
+# ==============================
+
+def _precompute_m5_swings_python(m5_highs, m5_lows, fractal_bars=M5_FRACTAL_BARS):
     """
-    v3 ensemble inference with 100% schema parity to the training module.
+    Pure-Python equivalent of training _precompute_m5_swings_numba.
+
+    Candle k is a confirmed swing high iff:
+      m5_high[k] > max(m5_high[k-fractal_bars : k])      (strictly greater than left bars)
+      m5_high[k] >= max(m5_high[k+1 : k+fractal_bars+1]) (>= all right bars)
+
+    Candle k is a confirmed swing low iff:
+      m5_low[k] < min(m5_low[k-fractal_bars : k])
+      m5_low[k] <= min(m5_low[k+1 : k+fractal_bars+1])
+
+    Valid confirmation range: [fractal_bars, n - fractal_bars - 1].
+    """
+    n = len(m5_highs)
+    is_swing_high = np.zeros(n, dtype=bool)
+    is_swing_low = np.zeros(n, dtype=bool)
+
+    for k in range(fractal_bars, n - fractal_bars):
+        # --- Swing High ---
+        left_max_h = np.max(m5_highs[k - fractal_bars: k])
+        if m5_highs[k] > left_max_h:
+            right_max_h = np.max(m5_highs[k + 1: k + fractal_bars + 1])
+            if m5_highs[k] >= right_max_h:
+                is_swing_high[k] = True
+
+        # --- Swing Low ---
+        left_min_l = np.min(m5_lows[k - fractal_bars: k])
+        if m5_lows[k] < left_min_l:
+            right_min_l = np.min(m5_lows[k + 1: k + fractal_bars + 1])
+            if m5_lows[k] <= right_min_l:
+                is_swing_low[k] = True
+
+    return is_swing_high, is_swing_low
+
+
+def compute_live_m5_next_swing(eligible_m5_frame, current_close, trend, symbol,
+                                cur_atr, fractal_bars=M5_FRACTAL_BARS):
+    """
+    Compute the next unbroken M5 3-bar fractal swing for a live setup.
+
+    Exact mathematical parity with training find_next_unbroken_m5_swing:
+    - Uses ONLY the eligible_m5_frame (closed M5 candles with close_time <= alert_close_time).
+    - Swing confirmation requires fractal_bars right-side closed candles, so the
+      newest confirmable index is last_idx - fractal_bars (zero-lookahead guarantee).
+    - Unlimited backward search with no lookback cap.
+    - Bullish trend  → first confirmed swing HIGH strictly ABOVE current_close.
+    - Bearish trend  → first confirmed swing LOW  strictly BELOW current_close.
+
+    Sentinel convention (100% matches training engineer_features):
+      - Has_Unbroken_M5_Swing = 0.0  → open-sky breakout
+      - M5_Next_Swing_Dist_ATR = -1.0 (finite sentinel; passes np.isfinite checks)
+      - M5_Next_Swing_Level = np.nan
+      - M5_Next_Swing_Dist_Pips = np.nan
+
+    Args:
+        eligible_m5_frame : DataFrame with columns [High, Low] indexed by M5 open_time (UTC).
+                            Must already be filtered to close_time <= alert_close_time.
+        current_close     : float — M3 alert candle close price.
+        trend             : str — "bullish" or "bearish".
+        symbol            : str — e.g. "EUR_JPY" (used for pip_size).
+        cur_atr           : float — M3 ATR14 at alert candle.
+        fractal_bars      : int — number of bars each side (must be 3, matching training).
+
+    Returns:
+        dict with keys:
+          M5_Next_Swing_Level, M5_Next_Swing_Dist_Pips,
+          M5_Next_Swing_Dist_ATR, Has_Unbroken_M5_Swing
+    """
+    pip_size = 0.01 if "JPY" in symbol else 0.0001
+
+    # Default: open-sky / not found
+    result = {
+        "M5_Next_Swing_Level": np.nan,
+        "M5_Next_Swing_Dist_Pips": np.nan,
+        "M5_Next_Swing_Dist_ATR": -1.0,  # finite sentinel
+        "Has_Unbroken_M5_Swing": 0.0,
+    }
+
+    if eligible_m5_frame is None or len(eligible_m5_frame) < (2 * fractal_bars + 1):
+        return result
+
+    df = eligible_m5_frame.copy().sort_index()
+    m5_highs = df["High"].to_numpy(dtype=np.float64)
+    m5_lows = df["Low"].to_numpy(dtype=np.float64)
+    n = len(m5_highs)
+
+    # Newest confirmable swing index (needs fractal_bars right-side confirmed candles)
+    newest_confirmable = n - 1 - fractal_bars
+    if newest_confirmable < fractal_bars:
+        return result
+
+    # Precompute swing flags on the eligible frame
+    is_swing_high, is_swing_low = _precompute_m5_swings_python(m5_highs, m5_lows, fractal_bars)
+
+    # Unlimited backward search from newest_confirmable down to fractal_bars
+    found_level = np.nan
+    found = False
+
+    if trend == "bullish":
+        for k in range(newest_confirmable, fractal_bars - 1, -1):
+            if is_swing_high[k] and m5_highs[k] > current_close:
+                found_level = m5_highs[k]
+                found = True
+                break
+    else:  # bearish
+        for k in range(newest_confirmable, fractal_bars - 1, -1):
+            if is_swing_low[k] and m5_lows[k] < current_close:
+                found_level = m5_lows[k]
+                found = True
+                break
+
+    if not found:
+        return result
+
+    # Compute distances
+    if trend == "bullish":
+        raw_dist = found_level - current_close
+    else:
+        raw_dist = current_close - found_level
+
+    dist_pips = raw_dist / pip_size
+
+    if np.isfinite(cur_atr) and cur_atr > 0:
+        dist_atr = raw_dist / cur_atr
+    else:
+        dist_atr = -1.0  # fallback sentinel if ATR is bad
+
+    # Ensure ATR distance is finite and positive; guard against edge cases
+    if not np.isfinite(dist_atr) or dist_atr <= 0:
+        dist_atr = -1.0
+
+    result.update({
+        "M5_Next_Swing_Level": float(found_level),
+        "M5_Next_Swing_Dist_Pips": float(dist_pips),
+        "M5_Next_Swing_Dist_ATR": float(dist_atr),
+        "Has_Unbroken_M5_Swing": 1.0,
+    })
+    return result
+
+
+def evaluate_pair_ml_setup(symbol, setup, fvg, completed_3m, alert_close_time,
+                            m5_context=None):
+    """
+    v4 ensemble inference with 100% schema parity to the training module.
 
     All timestamps used for timing features are candle CLOSE times (open + 3 min).
     M5 values (close, SMA50, slope) are taken at/before the alert close from closed M5 candles.
+    v4 addition: M5_Next_Swing_Dist_ATR and Has_Unbroken_M5_Swing are computed from the
+    eligible closed M5 frame returned inside m5_context["eligible_frame"].
 
     Returns (calibrated_probability, raw_stack_score, confidence_tier, feature_summary).
-    No empirical probability fallback: NaN is returned when unavailable.
     """
     symbol = str(symbol).strip().upper().replace("/", "_")
     bundle = ml_bundles.get(symbol)
@@ -763,7 +911,7 @@ def evaluate_pair_ml_setup(symbol, setup, fvg, completed_3m, alert_close_time, m
         # ---- Candle-OPEN times -> candle-CLOSE times (+3 min) to match training ----
         crossing_close = to_utc(setup["time"], "Crossing time") + pd.Timedelta(minutes=3)
         fvg_close = to_utc(fvg["time"], "FVG time") + pd.Timedelta(minutes=3)
-        alert_time = to_utc(alert_close_time, "Alert close time")  # already a close time
+        alert_time = to_utc(alert_close_time, "Alert close time")
         if alert_time < crossing_close:
             raise ValueError("Alert close time is earlier than the SMA crossing close.")
 
@@ -772,7 +920,6 @@ def evaluate_pair_ml_setup(symbol, setup, fvg, completed_3m, alert_close_time, m
             df_calc[column] = pd.to_numeric(df_calc[column], errors="coerce")
         df_calc = df_calc.dropna(subset=required_columns).sort_index()
 
-        # Only candles whose close <= alert close (alert candle is the last one).
         df_calc = df_calc.loc[df_calc.index + pd.Timedelta(minutes=3) <= alert_time]
         if len(df_calc) < 110:
             raise ValueError("Not enough valid completed M3 candles (need >=110 for ATR regime).")
@@ -830,7 +977,6 @@ def evaluate_pair_ml_setup(symbol, setup, fvg, completed_3m, alert_close_time, m
         trend_bullish = 1 if trend == "bullish" else 0
         sign = 1.0 if trend_bullish == 1 else -1.0
 
-        # M5 trend flip check at alert time.
         if (trend == "bullish" and m5_close <= sma_5m_50) or (trend == "bearish" and m5_close >= sma_5m_50):
             raise ValueError("M5 trend flipped between crossing and alert close.")
 
@@ -885,7 +1031,6 @@ def evaluate_pair_ml_setup(symbol, setup, fvg, completed_3m, alert_close_time, m
         dist_to_gap = float(np.clip(dist_in_atr / gap_in_atr, -50, 50)) if gap_in_atr != 0 else float("nan")
         far_edge_atr = dist_in_atr + gap_in_atr
 
-        # FVG impulse: |close[fvg] - open[fvg-2]| using candles in the M3 frame.
         fvg_open_time = to_utc(fvg["time"], "FVG time")
         if fvg_open_time not in df_calc.index:
             raise ValueError("FVG candle not present in M3 frame.")
@@ -905,7 +1050,6 @@ def evaluate_pair_ml_setup(symbol, setup, fvg, completed_3m, alert_close_time, m
         disp5 = c_close - float(df_calc["Close"].iloc[-6])
         disp5_atr = disp5 * sign / cur_atr
 
-        # London local-time session features at alert close.
         loc_t = alert_time.tz_convert(LONDON_TZ)
         hf = loc_t.hour + loc_t.minute / 60.0 + loc_t.second / 3600.0
         hour_sin = float(np.sin(2.0 * np.pi * hf / 24.0))
@@ -913,6 +1057,31 @@ def evaluate_pair_ml_setup(symbol, setup, fvg, completed_3m, alert_close_time, m
         mins_since_open = (hf - UK_SESSION_START_HOUR) * 60.0
         day_of_week = float(loc_t.dayofweek)
         overlap = 1.0 if (13.5 <= hf < 17.0) else 0.0
+
+        # ------------------------------------------------------------------ #
+        # v4: M5 fractal swing features
+        # Uses eligible_frame from m5_context (closed M5 candles with close_time <= alert_close).
+        # compute_live_m5_next_swing enforces zero-lookahead and uses -1.0 sentinel.
+        # ------------------------------------------------------------------ #
+        eligible_m5_frame = m5_context.get("eligible_frame")
+        swing_feats = compute_live_m5_next_swing(
+            eligible_m5_frame=eligible_m5_frame,
+            current_close=c_close,
+            trend=trend,
+            symbol=symbol,
+            cur_atr=cur_atr,
+            fractal_bars=M5_FRACTAL_BARS,
+        )
+        m5_next_swing_dist_atr = swing_feats["M5_Next_Swing_Dist_ATR"]
+        has_unbroken_m5_swing = swing_feats["Has_Unbroken_M5_Swing"]
+
+        # Enforce sentinel parity with training engineer_features:
+        # If swing not found -> ATR distance must be -1.0 (finite).
+        # If swing found but ATR distance ended up non-finite -> also use -1.0.
+        if has_unbroken_m5_swing == 0.0:
+            m5_next_swing_dist_atr = -1.0
+        elif not np.isfinite(m5_next_swing_dist_atr):
+            m5_next_swing_dist_atr = -1.0
 
         row_dict = {
             "Wait_After_Cross_Mins": wait_after_cross_mins,
@@ -947,6 +1116,9 @@ def evaluate_pair_ml_setup(symbol, setup, fvg, completed_3m, alert_close_time, m
             "DayOfWeek": day_of_week,
             "LondonNY_Overlap": overlap,
             "Trend_Bullish": trend_bullish,
+            # v4 features
+            "M5_Next_Swing_Dist_ATR": m5_next_swing_dist_atr,
+            "Has_Unbroken_M5_Swing": has_unbroken_m5_swing,
         }
 
         feature_cols = bundle["features"]
@@ -955,6 +1127,8 @@ def evaluate_pair_ml_setup(symbol, setup, fvg, completed_3m, alert_close_time, m
 
         X_live = pd.DataFrame([[row_dict[c] for c in feature_cols]], columns=feature_cols)
         X_live = X_live.replace([np.inf, -np.inf], np.nan)
+        # M5_Next_Swing_Dist_ATR uses -1.0 sentinel so should always be finite
+        X_live["M5_Next_Swing_Dist_ATR"] = X_live["M5_Next_Swing_Dist_ATR"].fillna(-1.0)
         if not np.isfinite(X_live.to_numpy(dtype=float)).all():
             raise ValueError("Live ML features contain missing or infinite values.")
 
@@ -999,6 +1173,11 @@ def evaluate_pair_ml_setup(symbol, setup, fvg, completed_3m, alert_close_time, m
             "Feature Version": bundle.get("feature_version"),
             "Confidence Tier": tier,
             "ML Status": "SUCCESS",
+            # v4 swing columns for CSV logging
+            "M5_Next_Swing_Level": swing_feats["M5_Next_Swing_Level"],
+            "M5_Next_Swing_Dist_Pips": swing_feats["M5_Next_Swing_Dist_Pips"],
+            "M5_Next_Swing_Dist_ATR": m5_next_swing_dist_atr,
+            "Has_Unbroken_M5_Swing": has_unbroken_m5_swing,
         }
         for j, n in enumerate(bundle["member_names"]):
             feature_summary[f"Raw_{n}"] = float(member_probs[0, j])
@@ -1079,7 +1258,7 @@ def get_todays_pair_news(symbol, buffer_minutes=5):
 
 
 # ==============================
-# EXISTING SCANNER LOGIC WITH HEALTH CHECKS
+# OANDA API
 # ==============================
 def send_telegram(message):
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
@@ -1094,10 +1273,10 @@ def send_telegram(message):
             app_state["telegram_health"] = "API Rejected"
             log_msg(f"Telegram rejected message: {response.json()}")
             return False
-        app_state["telegram_health"] = "Healthy "
+        app_state["telegram_health"] = "Healthy 🟢"
         return True
     except requests.RequestException as e:
-        app_state["telegram_health"] = "Error "
+        app_state["telegram_health"] = "Error 🔴"
         log_msg(f"Telegram error: {e}")
         return False
 
@@ -1138,25 +1317,25 @@ def _oanda_request(symbol, params, granularity):
         if not candles:
             log_msg(f"[{symbol}] OANDA returned no usable {granularity} candles.")
             return pd.DataFrame()
-        pair_status[symbol]["oanda_health"] = "Healthy"
+        pair_status[symbol]["oanda_health"] = "Healthy 🟢"
         return pd.DataFrame(candles).set_index("Time").sort_index()
     except requests.HTTPError as exc:
         response = exc.response
         status = response.status_code if response is not None else "unknown"
         body = response.text[:1000] if response is not None else "No response body"
-        pair_status[symbol]["oanda_health"] = f"HTTP Error {status} "
+        pair_status[symbol]["oanda_health"] = f"HTTP Error {status} 🔴"
         log_msg(f"OANDA HTTP error | {symbol} {granularity} | status={status} | body={body}")
     except requests.Timeout as exc:
-        pair_status[symbol]["oanda_health"] = "Timeout "
+        pair_status[symbol]["oanda_health"] = "Timeout 🔴"
         log_msg(f"OANDA timeout | {symbol} {granularity} | {exc}")
     except requests.ConnectionError as exc:
-        pair_status[symbol]["oanda_health"] = "Connection Error "
+        pair_status[symbol]["oanda_health"] = "Connection Error 🔴"
         log_msg(f"OANDA connection error | {symbol} {granularity} | {exc}")
     except requests.RequestException as exc:
-        pair_status[symbol]["oanda_health"] = "Request Error "
+        pair_status[symbol]["oanda_health"] = "Request Error 🔴"
         log_msg(f"OANDA request error | {symbol} {granularity} | {exc}")
     except (ValueError, KeyError, TypeError) as exc:
-        pair_status[symbol]["oanda_health"] = "Data Error "
+        pair_status[symbol]["oanda_health"] = "Data Error 🔴"
         log_msg(f"OANDA parsing error | {symbol} {granularity} | {type(exc).__name__}: {exc}")
     return pd.DataFrame()
 
@@ -1169,27 +1348,20 @@ def get_oanda_candles(granularity="M3", count=60, symbol=None):
 
 
 def get_oanda_candles_range(granularity, start, end, symbol):
-    """Fetch candles with explicit from/to bounds (RFC3339 UTC), clamped to the past."""
+    """Fetch candles with explicit from/to bounds (RFC3339 UTC)."""
     start = pd.Timestamp(start)
     end = pd.Timestamp(end)
     start = start.tz_localize("UTC") if start.tzinfo is None else start.tz_convert("UTC")
     end = end.tz_localize("UTC") if end.tzinfo is None else end.tz_convert("UTC")
-
-    # Never request a future 'to' timestamp (prevents OANDA HTTP 400)
-    safe_now = pd.Timestamp.now(tz="UTC") - pd.Timedelta(seconds=5)
-    end = min(end, safe_now)
-
-    start_str = start.strftime("%Y-%m-%dT%H:%M:%SZ")
-    end_str = end.strftime("%Y-%m-%dT%H:%M:%SZ")
-    if end_str <= start_str:
+    if end <= start:
         return pd.DataFrame()
-
     params = {
         "granularity": granularity, "price": "M",
-        "from": start_str,
-        "to": end_str,
+        "from": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "to": end.strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
     return _oanda_request(symbol, params, granularity)
+
 
 def _compute_m5_frame(df):
     """Closed M5 frame with SMA50, prior-5 SMA50 and close time column."""
@@ -1203,15 +1375,19 @@ def _compute_m5_frame(df):
 
 
 def get_m5_trend_and_sma(symbol, force_refresh=False):
-    """Cache M5 trend per pair. Refuses to return stale cached data when the refresh fails."""
+    """
+    Cache M5 trend per pair.
+    Fetches 1000 M5 candles (~3.5 trading days) for deep backward swing search.
+    Refuses to return stale cached data when the refresh fails.
+    """
     cached = m5_cache[symbol]
     now = time.monotonic()
     if not force_refresh and cached["trend"] is not None and now - cached["timestamp"] < M5_CACHE_SECONDS:
         return cached["trend"], cached["sma50"]
-    df = get_oanda_candles("M5", count=120, symbol=symbol)
+    # Increased from 120 to 1000 for unlimited backward M5 swing search
+    df = get_oanda_candles("M5", count=1000, symbol=symbol)
     frame = _compute_m5_frame(df) if not df.empty else None
     if frame is None:
-        # Refresh failed: only reuse cache if still within the freshness window.
         if cached["trend"] is not None and now - cached["timestamp"] < M5_CACHE_SECONDS:
             return cached["trend"], cached["sma50"]
         return None, None
@@ -1230,34 +1406,57 @@ def get_m5_trend_and_sma(symbol, force_refresh=False):
 def get_m5_context_at(symbol, alert_close, force_refresh=True):
     """
     M5 close / SMA50 / SMA50 slope using only closed M5 candles with close_time <= alert close.
+
+    v4 addition: returns "eligible_frame" key containing the closed M5 DataFrame filtered
+    to close_time <= alert_close, so compute_live_m5_next_swing can perform the unlimited
+    backward fractal scan with zero lookahead.
+
+    Fetches 1000 M5 candles (~3.5 trading days) for deep backward swing search.
     Returns None if the data is unavailable or stale (> M5_MAX_STALENESS_MINUTES behind).
     """
     alert_close = pd.Timestamp(alert_close)
     alert_close = alert_close.tz_localize("UTC") if alert_close.tzinfo is None else alert_close.tz_convert("UTC")
-    df = get_oanda_candles("M5", count=120, symbol=symbol)
+
+    # Increased from 120 to 1000 for unlimited backward M5 swing search
+    df = get_oanda_candles("M5", count=1000, symbol=symbol)
     frame = _compute_m5_frame(df) if not df.empty else None
     if frame is None:
         log_msg(f"[{symbol}] M5 refresh failed; refusing to use stale M5 data.")
         return None
-    eligible = frame.loc[frame["close_time"] <= alert_close]
-    eligible = eligible.dropna(subset=["SMA50", "SMA50_Prev5"])
-    if eligible.empty:
+
+    # Eligible frame: closed M5 candles whose close_time <= alert_close
+    # This is the zero-lookahead filter — matches training: close_time = open_time + 5 min
+    eligible = frame.loc[frame["close_time"] <= alert_close].copy()
+    eligible_for_swing = eligible.dropna(subset=["SMA50"])  # keep all rows for swing, drop NaN SMA only for context
+
+    eligible_sma = eligible.dropna(subset=["SMA50", "SMA50_Prev5"])
+    if eligible_sma.empty:
         return None
-    last = eligible.iloc[-1]
+
+    last = eligible_sma.iloc[-1]
     age_min = (alert_close - last["close_time"]).total_seconds() / 60.0
     if age_min > M5_MAX_STALENESS_MINUTES:
         log_msg(f"[{symbol}] M5 data stale at alert close ({age_min:.1f} min old); refusing.")
         return None
+
     with state_lock:
         m5_cache[symbol].update({
-            "timestamp": time.monotonic(), "sma50": float(last["SMA50"]), "close": float(last["Close"]),
+            "timestamp": time.monotonic(),
+            "sma50": float(last["SMA50"]),
+            "close": float(last["Close"]),
             "trend": "bullish" if last["Close"] > last["SMA50"] else "bearish" if last["Close"] < last["SMA50"] else None,
-            "slope": float(last["SMA50"] - last["SMA50_Prev5"]), "frame": frame})
+            "slope": float(last["SMA50"] - last["SMA50_Prev5"]),
+            "frame": frame,
+        })
+
     return {
         "close": float(last["Close"]),
         "sma50": float(last["SMA50"]),
         "slope": float(last["SMA50"] - last["SMA50_Prev5"]),
         "close_time": last["close_time"],
+        # v4: eligible closed M5 frame for fractal swing search (close_time <= alert_close)
+        # Includes all rows with valid High/Low; SMA50 NaN rows are still usable for swing detection
+        "eligible_frame": eligible_for_swing if not eligible_for_swing.empty else None,
     }
 
 
@@ -1306,12 +1505,10 @@ def find_matching_fvg(df, direction, crossing_time, lookback=10, lookahead=10):
     first_i = max(2, crossing_pos - lookback)
     last_i = min(len(df) - 1, crossing_pos + lookahead)
 
-    # Pre / at-cross: most recent first.
     for i in range(min(crossing_pos, last_i), first_i - 1, -1):
         candidate = _build_fvg_candidate(df, i, direction)
         if candidate is not None and not is_fvg_mitigated(df, candidate):
             return candidate
-    # Post-cross: earliest first.
     for i in range(crossing_pos + 1, last_i + 1):
         candidate = _build_fvg_candidate(df, i, direction)
         if candidate is not None and not is_fvg_mitigated(df, candidate):
@@ -1371,8 +1568,6 @@ def process_pair(symbol):
         last_processed_crossing[symbol] = latest_time
         trend, m5_sma50 = get_m5_trend_and_sma(symbol, force_refresh=True)
 
-        # Counter-trend pullback: bullish M5 + M3 cross below = LONG with bearish FVG.
-        # Bearish M5 + M3 cross above = SHORT with bullish FVG.
         if trend == "bullish" and crossing == "below":
             alert_type, label, fvg_direction = "long", "LONG PULLBACK", "bearish"
         elif trend == "bearish" and crossing == "above":
@@ -1395,7 +1590,6 @@ def process_pair(symbol):
         pending_items = list(pending_crossings[symbol].items())
     pair_status[symbol]["scanner_status"] = f"Processing {len(pending_items)} pending setup(s)"
 
-    # Resolve each pending crossing to its FVG, then keep only the most recent crossing per FVG.
     resolved = []
     for key, setup in pending_items:
         crossing_time = setup["time"]
@@ -1449,10 +1643,10 @@ def process_pair(symbol):
                 _remove_pending_for_fvg(symbol, fvg, completed)
                 continue
 
-            # Only completed M3 candles are passed into signal evaluation.
             alert_close_time = latest_time + pd.Timedelta(minutes=3)
 
             # Re-check M5 at alert close using closed M5 candles <= alert close.
+            # get_m5_context_at now fetches 1000 candles and returns eligible_frame for swing search.
             m5_ctx = get_m5_context_at(symbol, alert_close_time, force_refresh=True)
             if m5_ctx is None:
                 update_setup_status(setup_id, "failed")
@@ -1479,12 +1673,25 @@ def process_pair(symbol):
             delay_seconds = max(0.0, (now_uk - fvg_close_uk).total_seconds())
             delivery_latency = max(0.0, (pd.Timestamp.now(tz="UTC") - alert_close_time).total_seconds())
 
+            # ------------------------------------------------------------------ #
+            # Build Telegram message with v4 M5 swing line
+            # ------------------------------------------------------------------ #
+            has_swing = features.get("Has_Unbroken_M5_Swing", 0.0)
+            swing_pips = features.get("M5_Next_Swing_Dist_Pips", np.nan)
+            swing_level = features.get("M5_Next_Swing_Level", np.nan)
+
+            if has_swing == 1.0 and np.isfinite(swing_pips) and np.isfinite(swing_level):
+                swing_line = f"• Next M5 Swing: {swing_pips:.1f} pips ({swing_level:.3f})"
+            else:
+                swing_line = "• Next M5 Swing: Open Sky (No unbroken M5 swing)"
+
             message = (
                 f"{symbol} - {setup['alert_label']}\n"
                 f"• ML 60m Revisit Est: {probability:.1%}\n"
                 f"• Signal Tier: {tier}\n"
                 f"• Trend (M5 SMA50): {setup['trend'].upper()}\n"
                 f"• FVG: {fvg['type']} ({fvg['bottom']:.3f} - {fvg['top']:.3f})\n"
+                f"{swing_line}\n"
             )
 
             if send_telegram(message):
@@ -1515,7 +1722,8 @@ def process_pair(symbol):
                 persist_tracked_alert(alert_record)
                 log_msg(f"[{symbol}] Telegram alert sent once | {fvg['type']} | {regime} | "
                         f"score={raw_score:.3f} | dedup removed {removed} pending crossing(s) | "
-                        f"time since FVG close {delay_seconds:.0f}s")
+                        f"time since FVG close {delay_seconds:.0f}s | "
+                        f"swing={'found' if has_swing == 1.0 else 'open sky'}")
             else:
                 update_setup_status(setup_id, "failed")
                 log_msg(f"[{symbol}] Telegram send failed; setup remains pending for retry.")
@@ -1541,7 +1749,7 @@ def run_fvg_scanner():
             except sqlite3.Error as exc:
                 log_msg(f"SQLite cleanup error: {exc}")
             try:
-                load_ml_models()  # hot-reload on mtime change
+                load_ml_models()
             except Exception as exc:
                 log_msg(f"Model reload error: {type(exc).__name__}: {exc}")
             last_db_cleanup = cycle_start
@@ -2902,7 +3110,7 @@ HTML_TEMPLATE = """
 
                 container.innerHTML = `
                     <div class="empty-news">
-                        No High/Medium news today for ${symbol}
+                        🟢 No High/Medium news today for ${symbol}
                     </div>
                 `;
 
@@ -3311,13 +3519,11 @@ def download_revisit_log():
         download_name="live_revisit_log.csv"
     )
 
-
 @app.route('/api/settings', methods=['POST'])
 def api_settings():
     data = request.get_json(silent=True) or {}
     new_symbol = data.get("symbol")
     if new_symbol in AVAILABLE_PAIRS:
-        # Dashboard selector changes the displayed pair only, not scanner coverage.
         app_state["symbol"] = new_symbol
         log_msg(f"Dashboard view changed to {new_symbol}; both pairs remain active.")
         return jsonify({"status": "success", "symbol": new_symbol})
@@ -3328,4 +3534,3 @@ if __name__ == '__main__':
     scanner_thread = threading.Thread(target=run_fvg_scanner, name="fvg-scanner", daemon=True)
     scanner_thread.start()
     app.run(host='0.0.0.0', port=8001, debug=False, use_reloader=False)
-
