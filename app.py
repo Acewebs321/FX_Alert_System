@@ -453,8 +453,13 @@ def check_tracked_alerts():
 
     for alert in alerts_snapshot:
         window_start = alert["alert_close_time"]
-        window_end = min(alert["expires_at"], now_utc)
-        completed_1m = get_oanda_candles_range("M1", window_start, window_end + pd.Timedelta(minutes=1),
+        # Wait until at least one M1 candle has had time to close after the alert
+        if now_utc < window_start + pd.Timedelta(minutes=1):
+            continue
+
+        safe_now = now_utc - pd.Timedelta(seconds=5)
+        window_end = min(alert["expires_at"] + pd.Timedelta(minutes=1), safe_now)
+        completed_1m = get_oanda_candles_range("M1", window_start, window_end,
                                                symbol=alert["symbol"])
         if completed_1m.empty:
             continue
@@ -1348,17 +1353,24 @@ def get_oanda_candles(granularity="M3", count=60, symbol=None):
 
 
 def get_oanda_candles_range(granularity, start, end, symbol):
-    """Fetch candles with explicit from/to bounds (RFC3339 UTC)."""
     start = pd.Timestamp(start)
     end = pd.Timestamp(end)
     start = start.tz_localize("UTC") if start.tzinfo is None else start.tz_convert("UTC")
     end = end.tz_localize("UTC") if end.tzinfo is None else end.tz_convert("UTC")
-    if end <= start:
+
+    safe_now = pd.Timestamp.now(tz="UTC") - pd.Timedelta(seconds=5)
+    end = min(end, safe_now)
+
+    start_str = start.strftime("%Y-%m-%dT%H:%M:%SZ")
+    end_str = end.strftime("%Y-%m-%dT%H:%M:%SZ")
+    if end_str <= start_str:
         return pd.DataFrame()
+
     params = {
-        "granularity": granularity, "price": "M",
-        "from": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "to": end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "granularity": granularity,
+        "price": "M",
+        "from": start_str,
+        "to": end_str,
     }
     return _oanda_request(symbol, params, granularity)
 
