@@ -229,8 +229,8 @@ def load_ml_models(force=False):
 def update_ml_status_badge():
     for pair in AVAILABLE_PAIRS:
         pair_status[pair]["ml_status"] = (
-            f"Loaded ({pair}) 🟢" if ml_bundles.get(pair) is not None
-            else f"Model Unavailable ({pair}) 🟡"
+            f"Loaded ({pair}) " if ml_bundles.get(pair) is not None
+            else f"Model Unavailable ({pair}) "
         )
     app_state["ml_status"] = "Both pair models checked"
 
@@ -1278,10 +1278,10 @@ def send_telegram(message):
             app_state["telegram_health"] = "API Rejected"
             log_msg(f"Telegram rejected message: {response.json()}")
             return False
-        app_state["telegram_health"] = "Healthy 🟢"
+        app_state["telegram_health"] = "Healthy "
         return True
     except requests.RequestException as e:
-        app_state["telegram_health"] = "Error 🔴"
+        app_state["telegram_health"] = "Error "
         log_msg(f"Telegram error: {e}")
         return False
 
@@ -1322,25 +1322,25 @@ def _oanda_request(symbol, params, granularity):
         if not candles:
             log_msg(f"[{symbol}] OANDA returned no usable {granularity} candles.")
             return pd.DataFrame()
-        pair_status[symbol]["oanda_health"] = "Healthy 🟢"
+        pair_status[symbol]["oanda_health"] = "Healthy "
         return pd.DataFrame(candles).set_index("Time").sort_index()
     except requests.HTTPError as exc:
         response = exc.response
         status = response.status_code if response is not None else "unknown"
         body = response.text[:1000] if response is not None else "No response body"
-        pair_status[symbol]["oanda_health"] = f"HTTP Error {status} 🔴"
+        pair_status[symbol]["oanda_health"] = f"HTTP Error {status} "
         log_msg(f"OANDA HTTP error | {symbol} {granularity} | status={status} | body={body}")
     except requests.Timeout as exc:
-        pair_status[symbol]["oanda_health"] = "Timeout 🔴"
+        pair_status[symbol]["oanda_health"] = "Timeout "
         log_msg(f"OANDA timeout | {symbol} {granularity} | {exc}")
     except requests.ConnectionError as exc:
-        pair_status[symbol]["oanda_health"] = "Connection Error 🔴"
+        pair_status[symbol]["oanda_health"] = "Connection Error "
         log_msg(f"OANDA connection error | {symbol} {granularity} | {exc}")
     except requests.RequestException as exc:
-        pair_status[symbol]["oanda_health"] = "Request Error 🔴"
+        pair_status[symbol]["oanda_health"] = "Request Error "
         log_msg(f"OANDA request error | {symbol} {granularity} | {exc}")
     except (ValueError, KeyError, TypeError) as exc:
-        pair_status[symbol]["oanda_health"] = "Data Error 🔴"
+        pair_status[symbol]["oanda_health"] = "Data Error "
         log_msg(f"OANDA parsing error | {symbol} {granularity} | {type(exc).__name__}: {exc}")
     return pd.DataFrame()
 
@@ -1530,7 +1530,7 @@ def find_matching_fvg(df, direction, crossing_time, lookback=10, lookahead=10):
 
 def is_trading_time():
     uk_time = datetime.now(ZoneInfo("Europe/London"))
-    return 7 <= uk_time.hour < 20
+    return 4 <= uk_time.hour < 20
 
 
 def _remove_pending_for_fvg(symbol, fvg, completed):
